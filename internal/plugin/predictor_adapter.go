@@ -88,9 +88,15 @@ func (m *Manager) fetchPredictorSnapshot(ctx context.Context, key string) (predi
 		return predictor.AccountSnapshot{}, err
 	}
 	id, fallbackLabel := quotaIdentity(key)
+	// Prefer the mailbox already synced into the credential's auth file: it
+	// is the same label the quota page shows and costs no upstream call. A
+	// credential that was never refreshed falls back to the /api/me probe,
+	// which also carries the account name for entries that report no email.
 	label := fallbackLabel
-	if email := m.probeAccountLabel(ctx, m.bridge, base, quotaMaxTimeout, key); email != "" {
-		label = email
+	if stored := m.accountEmails(ctx); stored[id] != "" {
+		label = stored[id]
+	} else if probed := m.probeAccountLabel(ctx, m.bridge, base, quotaMaxTimeout, key); probed != "" {
+		label = probed
 	}
 	snap := predictor.AccountSnapshot{
 		KeyID: id, Label: label, At: time.Now().UTC(), PurchasedUSD: -1,

@@ -81,11 +81,17 @@ type quotaUsage struct {
 	// AccountLabel is the account email (name fallback) resolved from
 	// /api/me. It is display-only and never rendered inside the usage JSON.
 	AccountLabel string `json:"-"`
+	// Email is the bare account mailbox when /api/me reported one. It rides
+	// to HandleManagement (never into the usage JSON) so the resolved mailbox
+	// can be synced into the credential's own auth file — which is what lets
+	// the host panel title the credential with the email.
+	Email string `json:"-"`
 }
 
 type quotaCard struct {
 	KeyID string      `json:"key_id"`
 	Label string      `json:"label"`
+	Email string      `json:"email,omitempty"`
 	Usage *quotaUsage `json:"usage,omitempty"`
 	Error string      `json:"error,omitempty"`
 }
@@ -184,8 +190,25 @@ func (m *Manager) cachedAccountLabel(key string) string {
 	return entry.label
 }
 
-// rememberAccountLabel stores one successful identity probe.
-func (m *Manager) rememberAccountLabel(key, label string) {
+// cachedAccountEmail returns the cached bare mailbox for one credential, or
+// "" when the account reported no mailbox or the cache entry is stale.
+func (m *Manager) cachedAccountEmail(key string) string {
+	if m == nil {
+		return ""
+	}
+	hash := authKeyHash(key)
+	m.labelMu.Lock()
+	entry, ok := m.labelCache[hash]
+	m.labelMu.Unlock()
+	if !ok || entry.email == "" || time.Since(entry.fetchedAt) > accountLabelTTL {
+		return ""
+	}
+	return entry.email
+}
+
+// rememberAccountIdentity stores one successful identity probe: the account
+// mailbox and the display label derived from it.
+func (m *Manager) rememberAccountIdentity(key, email, label string) {
 	label = strings.TrimSpace(label)
 	if m == nil || label == "" {
 		return
@@ -195,7 +218,7 @@ func (m *Manager) rememberAccountLabel(key, label string) {
 	if m.labelCache == nil {
 		m.labelCache = make(map[string]labelEntry)
 	}
-	m.labelCache[hash] = labelEntry{label: label, fetchedAt: time.Now()}
+	m.labelCache[hash] = labelEntry{label: label, email: strings.TrimSpace(email), fetchedAt: time.Now()}
 	m.labelMu.Unlock()
 }
 
@@ -209,16 +232,23 @@ func (m *Manager) credentialLabel(key string) string {
 	return fallback
 }
 
-// probeAccountLabel resolves one credential's account email via POST
-// /api/me. It is best-effort: any failure leaves the digest fallback in
-// place and never fails the balance snapshot. A successful probe is cached
-// so subsequent snapshots make no extra upstream call.
-func (m *Manager) probeAccountLabel(ctx context.Context, bridge *HostBridge, base string, timeout time.Duration, key string) string {
-	if label := m.cachedAccountLabel(key); label != "" {
-		return label
+// probeAccountIdentity resolves one credential's /api/me identity: the bare
+// account mailbox and the display label derived from it (the email, falling
+// back to the account name). It is best-effort: any failure leaves zero
+// values in place and never fails the balance snapshot. A successful probe
+// is cached so subsequent snapshots make no extra upstream call.
+func (m *Manager) probeAccountIdentity(ctx context.Context, bridge *HostBridge, base string, timeout time.Duration, key string) (email, label string) {
+	hash := authKeyHash(key)
+	if m != nil {
+		m.labelMu.Lock()
+		entry, ok := m.labelCache[hash]
+		m.labelMu.Unlock()
+		if ok && entry.label != "" && time.Since(entry.fetchedAt) <= accountLabelTTL {
+			return entry.email, entry.label
+		}
 	}
 	if bridge == nil {
-		return ""
+		return "", ""
 	}
 	if timeout <= 0 || timeout > quotaMaxTimeout {
 		timeout = quotaMaxTimeout
@@ -238,17 +268,24 @@ func (m *Manager) probeAccountLabel(ctx context.Context, bridge *HostBridge, bas
 		Body: []byte("{}"),
 	})
 	if err != nil || resp.StatusCode != http.StatusOK {
-		return ""
+		return "", ""
 	}
 	var me accountMeResponse
 	if json.Unmarshal(resp.Body, &me) != nil {
-		return ""
+		return "", ""
 	}
-	label := strings.TrimSpace(me.Email)
+	email = strings.TrimSpace(me.Email)
+	label = email
 	if label == "" {
 		label = strings.TrimSpace(me.Name)
 	}
-	m.rememberAccountLabel(key, label)
+	m.rememberAccountIdentity(key, email, label)
+	return email, label
+}
+
+// probeAccountLabel is the display-label-only view of probeAccountIdentity.
+func (m *Manager) probeAccountLabel(ctx context.Context, bridge *HostBridge, base string, timeout time.Duration, key string) string {
+	_, label := m.probeAccountIdentity(ctx, bridge, base, timeout, key)
 	return label
 }
 
@@ -277,23 +314,36 @@ func (m *Manager) HandleManagement(ctx context.Context, req pluginapi.Management
 	m.mu.RUnlock()
 	if body.KeyID == "" {
 		// List is deliberately cheap: no upstream account calls. The page
-		// auto-refreshes only cards it has no cached snapshot for, so a
-		// reload never fan-outs one balance call per key against the
-		// 10 req/min account rate limit.
+		// uses the email (already synced into the auth file by a prior
+		// refresh) as the signal that a credential has been fetched once,
+		// and only auto-refreshes cards that still lack one. The manager's
+		// own label cache bridges the gap between a fresh probe and the
+		// next auth-file sync.
+		emails := m.accountEmails(ctx)
 		cards := make([]quotaCard, 0, len(keys))
 		for _, key := range keys {
-			id, _ := quotaIdentity(key.Value)
-			cards = append(cards, quotaCard{KeyID: id, Label: m.credentialLabel(key.Value)})
+			id, fallback := quotaIdentity(key.Value)
+			label, email := fallback, emails[id]
+			if email == "" {
+				email = m.cachedAccountEmail(key.Value)
+			}
+			if email != "" {
+				label = email
+			}
+			cards = append(cards, quotaCard{KeyID: id, Label: label, Email: email})
 		}
 		return quotaJSON(quotaList{Cards: cards})
 	}
 	for _, key := range keys {
-		id, _ := quotaIdentity(key.Value)
+		id, fallback := quotaIdentity(key.Value)
 		if id != body.KeyID {
 			continue
 		}
+		label := fallback
+		if cached := m.cachedAccountLabel(key.Value); cached != "" {
+			label = cached
+		}
 		usage, err := m.fetchQuota(ctx, m.bridge, baseURL, timeout, key.Value)
-		label := m.credentialLabel(key.Value)
 		if usage.AccountLabel != "" {
 			label = usage.AccountLabel
 		}
@@ -303,7 +353,17 @@ func (m *Manager) HandleManagement(ctx context.Context, req pluginapi.Management
 			// render, and the cached label (or credential hash) stays.
 			return quotaJSON(quotaCard{KeyID: id, Label: label, Error: err.Error()})
 		}
-		return quotaJSON(quotaCard{KeyID: id, Label: label, Usage: &usage})
+		// The account email is known only here, so this is where it is
+		// carried back into the credential's own auth file, which is what
+		// lets the host (and the panel's auth-file list) title the
+		// credential with the mailbox. Best-effort by design: a failed
+		// sync is a cosmetic loss and must never blank the quota card.
+		if usage.Email != "" {
+			if errSync := m.syncAccountEmail(ctx, key.Value, usage.Email); errSync != nil {
+				_ = m.bridge.Log("warn", "ollama credential email not synced", map[string]any{"reason": errSync.Error()})
+			}
+		}
+		return quotaJSON(quotaCard{KeyID: id, Label: label, Email: usage.Email, Usage: &usage})
 	}
 	return pluginapi.ManagementResponse{StatusCode: http.StatusNotFound, Body: []byte(`{"error":"unknown quota key"}`)}, nil
 }
@@ -366,7 +426,7 @@ func (m *Manager) fetchQuota(ctx context.Context, bridge *HostBridge, baseURL st
 	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
-	accountLabel := m.probeAccountLabel(ctx, bridge, base, timeout, key)
+	email, accountLabel := m.probeAccountIdentity(ctx, bridge, base, timeout, key)
 	get := func(path string) ([]byte, http.Header, error) {
 		resp, errDo := bridge.Do(ctx, pluginapi.HTTPRequest{
 			Method: http.MethodGet,
@@ -395,7 +455,7 @@ func (m *Manager) fetchQuota(ctx context.Context, bridge *HostBridge, baseURL st
 		// is the difference between a one-minute and a one-hour diagnosis.
 		return quotaUsage{}, fmt.Errorf("account balance response invalid: %v", err)
 	}
-	usage := quotaUsage{RefreshedAt: time.Now().UTC().Format(time.RFC3339), AccountLabel: accountLabel}
+	usage := quotaUsage{RefreshedAt: time.Now().UTC().Format(time.RFC3339), AccountLabel: accountLabel, Email: email}
 	usage.Rows, usage.Metrics, usage.BalanceUSD, usage.PurchasedUSD = balanceRows(balance)
 
 	// Usage totals (best-effort): a wrong range/scope parameter is rejected

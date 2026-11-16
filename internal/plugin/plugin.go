@@ -66,10 +66,12 @@ type Manager struct {
 	labelCache map[string]labelEntry
 }
 
-// labelEntry is one cached account display label. Identity changes rarely,
-// so the TTL keeps the extra /api/me probe off every balance snapshot.
+// labelEntry is one cached account identity: the bare mailbox and the display
+// label derived from it. Identity changes rarely, so the TTL keeps the extra
+// /api/me probe off every balance snapshot.
 type labelEntry struct {
 	label     string
+	email     string
 	fetchedAt time.Time
 }
 
@@ -374,7 +376,7 @@ func (m *Manager) handleLifecycle(request []byte) ([]byte, error) {
 	// after the refresh loop settles so their starts interleave cleanly.
 	// The retired engine stops with a bounded join; its final flush runs
 	// once its loops have exited, before the swap below returns.
-	pred := m.buildPredictor(cfg)
+	pred := m.buildPredictor(context.Background(), cfg)
 	if old := m.swapPredictor(pred); old != nil {
 		old.Stop()
 		old.WaitStopped(predictorStopTimeout)
