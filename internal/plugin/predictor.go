@@ -36,6 +36,23 @@ func predictorKeys(cfg config.Config) []predictor.KeyRef {
 	return refs
 }
 
+// predictorSeededKeys overlays the mailboxes already synced into the auth
+// files onto the key refs' labels, so the predictor surface can show the
+// mailbox before its first sample lands. Only keyed lookups by the key-ref
+// id ("ollama-key-<digest>"); other entries are ignored.
+func predictorSeededKeys(cfg config.Config, emails map[string]string) []predictor.KeyRef {
+	keys := predictorKeys(cfg)
+	if len(emails) == 0 {
+		return keys
+	}
+	for i := range keys {
+		if email := emails[keys[i].ID]; email != "" {
+			keys[i].Label = email
+		}
+	}
+	return keys
+}
+
 // predictorDataDir resolves the persistence root: "off" disables
 // persistence, "" auto-resolves under the user home, explicit path passes
 // through. Auto-resolution failure degrades to memory-only with a warn
@@ -64,14 +81,7 @@ func (m *Manager) buildPredictor(ctx context.Context, cfg config.Config) *predic
 	// Seed labels from the auth files so the first page load after a restart
 	// shows the mailbox instead of the digest placeholder. This is a local
 	// host callback; it never reaches the account API.
-	keys := predictorKeys(cfg)
-	if emails := m.accountEmails(ctx); len(emails) > 0 {
-		for i := range keys {
-			if email := emails[keys[i].ID]; email != "" {
-				keys[i].Label = email
-			}
-		}
-	}
+	keys := predictorSeededKeys(cfg, m.accountEmails(ctx))
 	dataDir := predictorDataDir(cfg)
 	if dataDir != "" {
 		// Best-effort early MkdirAll so a bad path is visible in the log
@@ -88,7 +98,7 @@ func (m *Manager) buildPredictor(ctx context.Context, cfg config.Config) *predic
 		History:         cfg.Predictor.History,
 		Horizon:         cfg.Predictor.Horizon,
 		DataDir:         dataDir,
-		Keys:            predictorKeys(cfg),
+		Keys:            keys,
 		Fetch:           m.fetchPredictorSnapshot,
 		Log:             m.predictorLog,
 	})

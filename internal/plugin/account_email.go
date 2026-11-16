@@ -56,7 +56,12 @@ func (m *Manager) syncAccountEmail(ctx context.Context, key, email string) error
 	path := ""
 	known := ""
 	for _, entry := range entries {
-		if !strings.EqualFold(strings.TrimSpace(entry.ID), id) && strings.TrimSpace(entry.Name) != fileName {
+		// The host's FileTokenStore derives entry.ID from the file path
+		// ("...-key-<hash>.json"), the plugin's materializer from the bare
+		// digest; compare with the suffix stripped so both spellings match,
+		// keeping the file-name fallback for hosts that expose another ID.
+		entryID := strings.TrimSuffix(strings.TrimSpace(entry.ID), ".json")
+		if !strings.EqualFold(entryID, id) && strings.TrimSpace(entry.Name) != fileName {
 			continue
 		}
 		path = strings.TrimSpace(entry.Path)

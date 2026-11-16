@@ -233,8 +233,23 @@ func fromChatCompletions(upstreamModel string, body []byte, ts *pluginapi.Thinki
 	}
 
 	var instr strings.Builder
+	// Images relocated out of tool results buffer across the contiguous run
+	// of function_call_output items: one carrier item per run, emitted right
+	// before the next non-tool output item, so the output run never splits
+	// (FR-005, Responses input contiguity).
+	var deferredURLs []string
+	flushRelocated := func() {
+		if len(deferredURLs) == 0 {
+			return
+		}
+		req.Input = append(req.Input, toolImageRelocationItem(deferredURLs))
+		deferredURLs = nil
+	}
 	for i := range src.Messages {
 		m := &src.Messages[i]
+		if m.Role != "tool" {
+			flushRelocated()
+		}
 		switch m.Role {
 		case "system", "developer":
 			parts, eErr := contentParts(m.Content, m.Role)
@@ -288,15 +303,14 @@ func fromChatCompletions(upstreamModel string, body []byte, ts *pluginapi.Thinki
 				"call_id": m.ToolCallID,
 				"output":  shared.JoinTexts(parts),
 			})
-			// Images cannot ride a function_call_output; the user carrier
-			// directly after the tool turn receives them (FR-005).
-			if urls := imageURLParts(parts); len(urls) > 0 {
-				req.Input = append(req.Input, toolImageRelocationItem(urls))
-			}
+			// Images cannot ride a function_call_output; the carrier waits
+			// for the end of the contiguous tool-output run (FR-005).
+			deferredURLs = append(deferredURLs, imageURLParts(parts)...)
 		default:
 			return nil, shared.ValidateRole(m.Role, EndpointPath)
 		}
 	}
+	flushRelocated()
 	req.Instructions = instr.String()
 
 	for _, t := range src.Tools {
@@ -355,8 +369,10 @@ func reasoningEffortFor(effort string, ts *pluginapi.ThinkingSupport) (string, b
 // dropped (no Responses equivalent); thinking/redacted_thinking blocks are
 // dropped because signed Anthropic chain-of-thought has no Responses input
 // representation (the thinking *control* maps to reasoning.effort); images
-// nested inside tool_result content are rejected descriptively, never
-// silently lost (FR-005). The tool_result is_error flag has no Responses
+// nested inside tool_result content are relocated into a user message item
+// after the run of function_call_output items — one carrier per run, so
+// nothing is silently lost (FR-005). The tool_result is_error flag has no
+// Responses
 // field and is preserved as an "[error] " marker in the output text rather
 // than lost silently.
 func fromClaudeMessages(upstreamModel string, body []byte, ts *pluginapi.ThinkingSupport) ([]byte, *errclass.Error) {
@@ -379,6 +395,18 @@ func fromClaudeMessages(upstreamModel string, body []byte, ts *pluginapi.Thinkin
 	}
 	req.Instructions = src.System
 
+	// Images relocated out of tool results buffer across the contiguous run
+	// of function_call_output items; flushRelocated emits one carrier per
+	// run right before the next non-output item (FR-005, Responses input
+	// contiguity).
+	var deferredURLs []string
+	flushRelocated := func() {
+		if len(deferredURLs) == 0 {
+			return
+		}
+		req.Input = append(req.Input, toolImageRelocationItem(deferredURLs))
+		deferredURLs = nil
+	}
 	for _, m := range src.Messages {
 		switch m.Role {
 		case "user", "assistant":
@@ -387,6 +415,7 @@ func fromClaudeMessages(upstreamModel string, body []byte, ts *pluginapi.Thinkin
 		}
 		var parts []map[string]any
 		flush := func() {
+			flushRelocated()
 			if len(parts) > 0 {
 				req.Input = append(req.Input, msgItem(m.Role, parts))
 				parts = nil
@@ -412,7 +441,7 @@ func fromClaudeMessages(upstreamModel string, body []byte, ts *pluginapi.Thinkin
 				})
 			case "tool_result":
 				flush()
-				output, images, eErr := shared.ToolResultContent(blk.Result, "function_call_output carries text only")
+				output, images, eErr := shared.ToolResultContent(blk.Result, "function_call_output carries text and images only")
 				if eErr != nil {
 					return nil, eErr
 				}
@@ -424,14 +453,11 @@ func fromClaudeMessages(upstreamModel string, body []byte, ts *pluginapi.Thinkin
 					"call_id": blk.CallID,
 					"output":  output,
 				})
-				// Images cannot ride a function_call_output; the user carrier
-				// directly after the tool turn receives them (FR-005).
-				if len(images) > 0 {
-					urls := make([]string, 0, len(images))
-					for _, img := range images {
-						urls = append(urls, img.ImageURL)
-					}
-					req.Input = append(req.Input, toolImageRelocationItem(urls))
+				// Images cannot ride a function_call_output; the carrier
+				// waits for the end of the contiguous tool-output run
+				// (FR-005).
+				for _, img := range images {
+					deferredURLs = append(deferredURLs, img.ImageURL)
 				}
 			case "thinking", "redacted_thinking":
 				// omitted per the FR-005 policy in the doc comment

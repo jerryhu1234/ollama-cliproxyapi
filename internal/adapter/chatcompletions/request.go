@@ -233,7 +233,7 @@ func claudeToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSuppo
 // relocation; non-text non-image blocks are rejected descriptively rather
 // than dropped (FR-005).
 func claudeResultText(content json.RawMessage) (string, []shared.ContentPart, *errclass.Error) {
-	return shared.ToolResultContent(content, "tool messages carry text only")
+	return shared.ToolResultContent(content, "tool messages carry text and images only")
 }
 
 // toolImageFollowup renders the user-level carrier for images relocated out
@@ -252,7 +252,11 @@ func toolImageFollowup(images []shared.ContentPart) ccMessage {
 // claudeUserMessages converts a user turn into Chat Completions messages:
 // text/image blocks become one user message (plain string when only
 // text), each tool_result block becomes a separate role:"tool" message
-// carrying its tool_use_id (FR-005).
+// carrying its tool_use_id (FR-005). Images relocated out of tool results
+// buffer across the contiguous run of tool messages: a CC wire requires
+// tool messages to sit directly after the assistant tool_calls turn, so
+// one carrier message is emitted after the last tool message of the run
+// rather than between tool messages.
 func claudeUserMessages(m *shared.ClaudeMessageRecord) ([]ccMessage, *errclass.Error) {
 	var msgs []ccMessage
 	var parts []ccContentPart
@@ -267,6 +271,18 @@ func claudeUserMessages(m *shared.ClaudeMessageRecord) ([]ccMessage, *errclass.E
 		msgs = append(msgs, ccMessage{Role: "user", Content: c})
 		parts = nil
 	}
+	var deferredParts []ccContentPart
+	flushImages := func() {
+		if len(deferredParts) == 0 {
+			return
+		}
+		flush()
+		parts := make([]ccContentPart, 0, len(deferredParts)+1)
+		parts = append(parts, ccContentPart{Type: "text", Text: shared.ToolResultImageNote})
+		parts = append(parts, deferredParts...)
+		msgs = append(msgs, ccMessage{Role: "user", Content: parts})
+		deferredParts = nil
+	}
 	if m.Content != "" {
 		parts = append(parts, ccContentPart{Type: "text", Text: m.Content})
 	}
@@ -274,8 +290,10 @@ func claudeUserMessages(m *shared.ClaudeMessageRecord) ([]ccMessage, *errclass.E
 		blk := &m.Blocks[i]
 		switch blk.Kind {
 		case "text":
+			flushImages()
 			parts = append(parts, ccContentPart{Type: "text", Text: blk.Text})
 		case "image":
+			flushImages()
 			parts = append(parts, ccContentPart{Type: "image_url", ImageURL: &imageURLField{URL: blk.URL}})
 		case "tool_result":
 			text, images, eErr := claudeResultText(blk.Result)
@@ -292,15 +310,19 @@ func claudeUserMessages(m *shared.ClaudeMessageRecord) ([]ccMessage, *errclass.E
 				Role: "tool", Content: text, ToolCallID: blk.CallID,
 			})
 			if len(images) > 0 {
-				// Images cannot ride a CC tool message; the user carrier
-				// directly after the tool turn receives them (FR-005).
-				msgs = append(msgs, toolImageFollowup(images))
+				// Images cannot ride a CC tool message; the carrier waits
+				// for the end of the contiguous tool-result run, one note
+				// per carrier (FR-005, tool-message adjacency).
+				for _, img := range images {
+					deferredParts = append(deferredParts, ccContentPart{Type: "image_url", ImageURL: &imageURLField{URL: img.ImageURL}})
+				}
 			}
 		default:
 			return nil, shared.UnsupportedPartType(blk.Kind, EndpointPath)
 		}
 	}
 	flush()
+	flushImages()
 	return msgs, nil
 }
 
@@ -444,10 +466,25 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 	if eErr != nil {
 		return nil, eErr
 	}
+	// Images relocated out of tool outputs buffer across the contiguous
+	// run of tool-role messages: a CC wire requires tool messages to sit
+	// directly after the assistant tool_calls turn, so the carrier emits
+	// once, after the run ends (FR-005, tool-message adjacency).
+	var deferredImages []shared.ContentPart
+	flushToolImages := func() {
+		if len(deferredImages) == 0 {
+			return
+		}
+		out.Messages = append(out.Messages, toolImageFollowup(deferredImages))
+		deferredImages = nil
+	}
 	for _, item := range items {
 		kind := shared.NormalizeResponsesItemType(item)
 		if kind == "" {
 			continue
+		}
+		if kind != "function_call_output" && kind != "custom_tool_call_output" {
+			flushToolImages()
 		}
 		switch kind {
 		case "message":
@@ -523,9 +560,9 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 				Role: "tool", Content: text, ToolCallID: item.CallID,
 			})
 			if len(images) > 0 {
-				// Images cannot ride a CC tool message; the user carrier
-				// directly after the tool turn receives them (FR-005).
-				out.Messages = append(out.Messages, toolImageFollowup(images))
+				// Images cannot ride a CC tool message; the carrier waits
+				// for the end of the contiguous tool-output run (FR-005).
+				deferredImages = append(deferredImages, images...)
 			}
 		case "reasoning":
 			// Historical reasoning items remain omitted unless a future lane
@@ -539,11 +576,16 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 			// These are execution records from another backend's turn
 			// (Codex shell calls, image generation, future builtin types):
 			// no CC representation exists, and replay must not block the
-			// request. Content-bearing parts keep their strict checks.
+			// request. Content-bearing parts keep their strict checks, and
+			// the executor logs the skipped type names via the debug
+			// bridge. Note: a future type carrying a non-string
+			// input/arguments field can still fail the array decode before
+			// reaching this switch.
 			continue
 		}
 	}
 
+	flushToolImages()
 	return encode(out), nil
 }
 

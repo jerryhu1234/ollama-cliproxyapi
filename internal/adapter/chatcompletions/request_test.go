@@ -1096,3 +1096,83 @@ func TestResponsesUndeclaredToolCallsPassthrough(t *testing.T) {
 		t.Fatalf("custom passthrough = %v", cust)
 	}
 }
+
+// Parallel tool results with images: the carrier must not split the
+// contiguous run of tool messages (a strict CC wire rejects tool messages
+// separated by user turns). One carrier message is emitted after the run.
+func TestResponsesParallelToolImageCarriersContiguous(t *testing.T) {
+	m := mustBuild(t, "openai-response", `{"input":[
+		{"type":"function_call","call_id":"c1","name":"snap","arguments":"{}"},
+		{"type":"function_call","call_id":"c2","name":"snap","arguments":"{}"},
+		{"type":"function_call_output","call_id":"c1","output":[
+			{"type":"text","text":"a"},{"type":"input_image","image_url":"https://x/1.png"}]},
+		{"type":"function_call_output","call_id":"c2","output":[
+			{"type":"text","text":"b"},{"type":"input_image","image_url":"https://x/2.png"}]}]}`, nil)
+	msgs := m["messages"].([]any)
+	// assistant(tool_calls c1,c2) -> tool(c1) -> tool(c2) -> user[carrier]
+	if len(msgs) != 4 {
+		t.Fatalf("want 4 messages, got %d: %v", len(msgs), msgs)
+	}
+	asst := msgs[0].(map[string]any)
+	if asst["role"] != "assistant" || len(asst["tool_calls"].([]any)) != 2 {
+		t.Fatalf("assistant turn wrong: %v", asst)
+	}
+	for i, want := range []string{"c1", "c2"} {
+		if msgs[i+1].(map[string]any)["role"] != "tool" {
+			t.Fatalf("message %d not tool: %v", i+1, msgs[i+1])
+		}
+		if msgs[i+1].(map[string]any)["tool_call_id"] != want {
+			t.Fatalf("message %d id = %v, want %s", i+1, msgs[i+1].(map[string]any)["tool_call_id"], want)
+		}
+	}
+	carrier := msgs[3].(map[string]any)
+	if carrier["role"] != "user" {
+		t.Fatalf("carrier missing: %v", carrier)
+	}
+	parts := carrier["content"].([]any)
+	if parts[0].(map[string]any)["text"] != shared.ToolResultImageNote ||
+		parts[1].(map[string]any)["image_url"].(map[string]any)["url"] != "https://x/1.png" ||
+		parts[2].(map[string]any)["image_url"].(map[string]any)["url"] != "https://x/2.png" {
+		t.Fatalf("carrier parts wrong: %v", parts)
+	}
+}
+
+// Claude-source twin: two tool_result blocks in one turn keep their tool
+// messages contiguity; the carrier lands after the last tool message.
+func TestClaudeParallelToolImageCarriersContiguous(t *testing.T) {
+	out, eErr := BuildRequest("m", "claude", []byte(`{"max_tokens":10,"messages":[
+		{"role":"user","content":"hi"},
+		{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"snap","input":{}},{"type":"tool_use","id":"t2","name":"snap","input":{}}]},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"a"},{"type":"image","source":{"type":"url","url":"https://x/1.png"}}]},
+			{"type":"tool_result","tool_use_id":"t2","content":[{"type":"text","text":"b"},{"type":"image","source":{"type":"url","url":"https://x/2.png"}}]}]}]}`), nil)
+	if eErr != nil {
+		t.Fatalf("unexpected error: %v", eErr)
+	}
+	msgs := decodeOut(t, out, nil)["messages"].([]any)
+	if len(msgs) != 5 {
+		t.Fatalf("want 5 messages, got %d: %v", len(msgs), msgs)
+	}
+	for i, want := range []string{"t1", "t2"} {
+		msg := msgs[i+2].(map[string]any)
+		if msg["role"] != "tool" || msg["tool_call_id"] != want {
+			t.Fatalf("tool run broken at %d: %v", i+1, msg)
+		}
+	}
+	parts := msgs[4].(map[string]any)["content"].([]any)
+	if parts[0].(map[string]any)["text"] != shared.ToolResultImageNote ||
+		parts[1].(map[string]any)["image_url"].(map[string]any)["url"] != "https://x/1.png" ||
+		parts[2].(map[string]any)["image_url"].(map[string]any)["url"] != "https://x/2.png" {
+		t.Fatalf("carrier parts wrong: %v", parts)
+	}
+}
+
+// A bare object input carries item identity through the responses leg:
+// one user message, no rejection (kernel normalizes the object).
+func TestResponsesBareObjectInput(t *testing.T) {
+	m := mustBuild(t, "openai-response", `{"input":{"type":"message","role":"user","content":"hi"}}`, nil)
+	msgs := m["messages"].([]any)
+	if len(msgs) != 1 || msgs[0].(map[string]any)["role"] != "user" || msgs[0].(map[string]any)["content"] != "hi" {
+		t.Fatalf("bare object input = %v", msgs)
+	}
+}

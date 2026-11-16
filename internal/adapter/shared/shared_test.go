@@ -641,9 +641,9 @@ func TestToolResultContent(t *testing.T) {
 	if eErr != nil || got != "" || len(images) != 1 || images[0].ImageURL != "data:image/png;base64,AAA" {
 		t.Errorf("base64 image block = %q, %v, %v", got, images, eErr)
 	}
-	if _, _, eErr := ToolResultContent(json.RawMessage(`[{"type":"document","source":{"type":"text"}}]`), "tool messages carry text only"); eErr == nil ||
+	if _, _, eErr := ToolResultContent(json.RawMessage(`[{"type":"document","source":{"type":"text"}}]`), "tool messages carry text and images only"); eErr == nil ||
 		eErr.Class != errclass.ClassTranslation ||
-		eErr.Message != `unsupported tool_result block type "document"; tool messages carry text only` {
+		eErr.Message != `unsupported tool_result block type "document"; tool messages carry text and images only` {
 		t.Errorf("non-text non-image block err = %+v", eErr)
 	}
 	if _, _, eErr := ToolResultContent(json.RawMessage(`[{"type":"image","source":{}}]`), "n"); eErr == nil || eErr.Class != errclass.ClassTranslation {
@@ -1890,5 +1890,21 @@ func TestDecodeClaudeMessages(t *testing.T) {
 		if eErr == nil || eErr.Class != errclass.ClassTranslation {
 			t.Errorf("%s: want ClassTranslation, got %+v", name, eErr)
 		}
+	}
+}
+
+// TestSkippedResponsesItemTypes: digest-safe observability helper must list
+// only unmapped first-seen types and stay silent on decodable failures.
+func TestSkippedResponsesItemTypes(t *testing.T) {
+	body := []byte(`{"input":[{"type":"local_shell_call"},{"type":"message","content":"hi"},{"type":"image_generation_call"},{"type":"local_shell_call"}]}`)
+	got := SkippedResponsesItemTypes(body)
+	if len(got) != 3 || got[0] != "local_shell_call" || got[1] != "image_generation_call" || got[2] != "local_shell_call" {
+		t.Errorf("skipped = %v", got)
+	}
+	if got := SkippedResponsesItemTypes([]byte(`{"input":"hi"}`)); got != nil {
+		t.Errorf("string input skipped = %v", got)
+	}
+	if got := SkippedResponsesItemTypes([]byte(`not json`)); got != nil {
+		t.Errorf("bad body skipped = %v", got)
 	}
 }

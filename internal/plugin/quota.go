@@ -273,7 +273,7 @@ func (m *Manager) probeAccountIdentity(ctx context.Context, bridge *HostBridge, 
 		// cost a whole day of diagnosis. Digest-safe fields only.
 		detail := ""
 		if err != nil {
-			detail = "transport error"
+			detail = err.Error()
 		} else {
 			detail = apiErrorSuffix(resp.StatusCode, resp.Body)
 		}
@@ -330,11 +330,11 @@ func (m *Manager) HandleManagement(ctx context.Context, req pluginapi.Management
 	m.mu.RUnlock()
 	if body.KeyID == "" {
 		// List is deliberately cheap: no upstream account calls. The page
-		// uses the email (already synced into the auth file by a prior
-		// refresh) as the signal that a credential has been fetched once,
-		// and only auto-refreshes cards that still lack one. The manager's
-		// own label cache bridges the gap between a fresh probe and the
-		// next auth-file sync.
+		// auto-refreshes cards it has not labeled yet; the manager's label/
+		// email caches bridge the gap between a fresh probe and the next
+		// auth-file sync. Name-only accounts (an /api/me that returns a
+		// name but no email) keep the cached label rather than dropping to
+		// the digest placeholder.
 		emails := m.accountEmails(ctx)
 		cards := make([]quotaCard, 0, len(keys))
 		for _, key := range keys {
@@ -345,6 +345,8 @@ func (m *Manager) HandleManagement(ctx context.Context, req pluginapi.Management
 			}
 			if email != "" {
 				label = email
+			} else if cached := m.cachedAccountLabel(key.Value); cached != "" {
+				label = cached
 			}
 			cards = append(cards, quotaCard{KeyID: id, Label: label, Email: email})
 		}

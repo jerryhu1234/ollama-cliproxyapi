@@ -267,3 +267,32 @@ func predictorFetches(calls []capturedCall) int {
 	}
 	return n
 }
+
+// TestBuildPredictorSeedsAccountEmailLabels pins the wiring the restart page
+// shows: mailboxes already synced into the auth files must reach the engine's
+// key refs, not be discarded on a fresh predictorKeys(cfg) recomputation.
+func TestBuildPredictorSeedsAccountEmailLabels(t *testing.T) {
+	f := &fakeCaller{responder: func(method string, payload []byte) ([]byte, error) {
+		if method == pluginabi.MethodHostAuthList {
+			return hostOK(hostAuthListResponse{Files: []pluginapi.HostAuthFileEntry{{
+				Name:  authFileNameFromHash(authKeyHash(testKey)),
+				ID:    authRecordIDFromHash(authKeyHash(testKey)),
+				Email: "seeded@example.test",
+			}}}), nil
+		}
+		return hostOK(map[string]any{}), nil
+	}}
+	m := NewManager(NewHostBridge(f.call))
+	m.cfg = config.Config{
+		APIKeys:   []config.APIKey{{Value: testKey}},
+		Predictor: config.Predictor{Enabled: true},
+	}
+	engine := m.buildPredictor(context.Background(), m.cfg)
+	if engine == nil {
+		t.Fatal("engine nil")
+	}
+	keys := engine.Keys()
+	if len(keys) != 1 || keys[0].Label != "seeded@example.test" {
+		t.Fatalf("seeded labels = %+v, want one key labeled seeded@example.test", keys)
+	}
+}

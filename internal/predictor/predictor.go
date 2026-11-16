@@ -246,6 +246,13 @@ func (e *Engine) WaitStopped(timeout time.Duration) bool {
 // Store exposes the engine's series store (views/tests only).
 func (e *Engine) Store() *Store { return e.store }
 
+// Keys returns a copy of the configured key refs — labels included — for
+// diagnostics and tests of the seeding path.
+func (e *Engine) Keys() []KeyRef {
+	out := make([]KeyRef, 0, len(e.opts.Keys))
+	return append(out, e.opts.Keys...)
+}
+
 func (e *Engine) now() time.Time { return e.opts.Now().UTC() }
 
 func (e *Engine) stopCtx() (context.Context, context.CancelFunc) {

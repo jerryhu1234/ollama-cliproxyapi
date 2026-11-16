@@ -1451,8 +1451,9 @@ func (r *ResponsesRequest) DecodeInstructions() (string, *errclass.Error) {
 // passes through, a plain JSON string surfaces as one synthesized
 // user-message item carrying the raw string bytes — each builder's
 // message pipeline renders it exactly as its former inline string branch
-// did, including dropping the empty string — and absent or null decodes
-// to zero items. Any other shape is a translation failure. One kernel owns
+// did, including dropping the empty string — absent or null decodes to
+// zero items, and a single object with item identity normalizes to a
+// one-item array. Anything else is a translation failure. One kernel owns
 // the string-or-items discrimination for both Responses-source builders so
 // it cannot diverge again.
 func (r *ResponsesRequest) DecodeInputItems() ([]RespItem, *errclass.Error) {
@@ -1470,13 +1471,19 @@ func (r *ResponsesRequest) DecodeInputItems() ([]RespItem, *errclass.Error) {
 		// forget the array wrapper still deliver a usable item, and the
 		// content survives instead of being rejected (no silent drop,
 		// FR-005 — this is strictly safer than CPA's gjson leniency,
-		// which silently ignores a non-string non-array input). An
-		// object without any item identity (type or role) is not an
-		// item, so it keeps the descriptive failure below.
+		// which silently ignores a non-string non-array input). An object
+		// that carries no item identity (no type, role, or content — the
+		// same test NormalizeResponsesItemType applies) is not an item,
+		// so it keeps the descriptive failure below.
 		var one RespItem
-		if err := json.Unmarshal(r.Input, &one); err != nil ||
-			(one.Type == "" && one.Role == "") {
+		if err := json.Unmarshal(r.Input, &one); err != nil {
 			return nil, errclass.Translation("input must be a string or an array of items: " + outerErr.Error())
+		}
+		if kind := NormalizeResponsesItemType(one); kind == "" {
+			return nil, errclass.Translation("input must be a string or an array of items: " + outerErr.Error())
+		} else if one.Type == "" {
+			// Compact-item default, same as the array form would apply.
+			one.Type = kind
 		}
 		items = []RespItem{one}
 	}
@@ -1683,9 +1690,11 @@ func (c ResponsesToolContext) ResolveCall(namespace, name string) (ResponsesTool
 // declaration is missing never fails, the name passes through upstream
 // (canonicalName's terminal fallback in CPA's responses_tool_index.go).
 // Declared identities win their chat name; namespaced passthrough keeps
-// this repo's ns__name convention. Alias-avoidance (CPA's avoidAlias) is
-// unreachable because declaration-side collision rejection already ensures
-// a passthrough candidate cannot equal a declared chat name.
+// this repo's ns__name convention, with CPA's avoidAlias guard: a qualified
+// candidate that collides with a *declared* flat tool name gets a "_1"
+// suffix rather than silently aliasing onto that other tool's identity —
+// build-time collision checking only compares declarations with each
+// other, never a runtime call name against declarations.
 func (c ResponsesToolContext) ResolveCallPassthrough(namespace, name string) string {
 	if id, ok := c.byIdentity[namespace+"\x00"+name]; ok {
 		return id.ChatName
@@ -1702,7 +1711,16 @@ func (c ResponsesToolContext) ResolveCallPassthrough(namespace, name string) str
 		// namespace exists to qualify with, and upstream owns the verdict.
 		return name
 	}
-	return namespace + "__" + name
+	candidate := namespace + "__" + name
+	if _, taken := c.byChatName[candidate]; !taken {
+		return candidate
+	}
+	for i := 1; ; i++ {
+		variant := fmt.Sprintf("%s_%d", candidate, i)
+		if _, taken := c.byChatName[variant]; !taken {
+			return variant
+		}
+	}
 }
 
 func (c ResponsesToolContext) ResolveChatName(name string) (ResponsesToolIdentity, bool) {
@@ -2157,6 +2175,40 @@ func NormalizeResponsesItemType(item RespItem) string {
 		return "message"
 	}
 	return ""
+}
+
+// translatedResponsesItemKinds lists the Responses input item kinds the
+// adapters convert into their target wire; every other kind is skipped
+// (CPA request-path parity).
+var translatedResponsesItemKinds = map[string]bool{
+	"message": true, "function_call": true, "custom_tool_call": true,
+	"function_call_output": true, "custom_tool_call_output": true,
+	"reasoning": true, "additional_tools": true,
+}
+
+// SkippedResponsesItemTypes tallies, in first-seen order, the input item
+// types a Responses-source builder will skip as unmapped execution records
+// (CPA-parity). Digest-safe observability input for the executor's debug
+// bridge: only type strings cross the surface, never content. Returns nil
+// when nothing skips or the body is not a decodable Responses request.
+func SkippedResponsesItemTypes(body []byte) []string {
+	var req ResponsesRequest
+	if err := json.Unmarshal(body, &req); err != nil {
+		return nil
+	}
+	items, eErr := req.DecodeInputItems()
+	if eErr != nil {
+		return nil
+	}
+	var out []string
+	for _, item := range items {
+		kind := NormalizeResponsesItemType(item)
+		if kind == "" || translatedResponsesItemKinds[kind] {
+			continue
+		}
+		out = append(out, kind)
+	}
+	return out
 }
 
 // IsContentPartType reports whether an OpenAI-style content part type is

@@ -99,6 +99,33 @@ func TestResolveCallPassthrough(t *testing.T) {
 	if got := empty.ResolveCallPassthrough("ns", "n"); got != "ns__n" {
 		t.Errorf("empty context = %q, want ns__n", got)
 	}
+
+	// A namespaced call whose qualified passthrough candidate equals a
+	// *declared* flat tool name must not alias onto that other tool's
+	// identity (CPA's avoidAlias guard at the call site).
+	req2 := &ResponsesRequest{Tools: []RespTool{
+		{Type: "function", Name: "z__undeclared", Parameters: json.RawMessage(`{"type":"object"}`)},
+	}}
+	ctx2, _, e := BuildResponsesToolContext(req2, "chat")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got := ctx2.ResolveCallPassthrough("z", "undeclared"); got != "z__undeclared_1" {
+		t.Errorf("alias guard = %q, want z__undeclared_1", got)
+	}
+}
+
+// A bare object with no type but a content field carries item identity via
+// the compact-item default, matching the array form {"content":"hi"}.
+func TestDecodeInputItemsObjectContentOnly(t *testing.T) {
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(`{"input":{"content":"hi"}}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	items, eErr := req.DecodeInputItems()
+	if eErr != nil || len(items) != 1 || items[0].Type != "message" || string(items[0].Content) != `"hi"` {
+		t.Errorf("content-only object = %+v, %v", items, eErr)
+	}
 }
 
 func TestResponsesFormatRoundTripPreservesRawSchema(t *testing.T) {

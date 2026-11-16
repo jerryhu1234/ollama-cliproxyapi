@@ -105,6 +105,7 @@ func (m *Manager) handleExecute(request []byte) ([]byte, error) {
 	if eErr != nil {
 		return classEnvelope(eErr), nil
 	}
+	m.logSkippedResponsesItems(req.SourceFormat, req.OriginalRequest)
 
 	url := catalog.JoinUpstreamURL(res.cfg.BaseURL, res.endpoint)
 	debugTrace("executor resolved public_model_len=%d upstream_model_len=%d route=%s url=%s key_count=%d", len(req.Model), len(res.rec.UpstreamID), res.route, url, len(res.cfg.APIKeys))
@@ -183,6 +184,21 @@ func buildUpstreamRequest(route catalog.Route, upstreamModel, sourceFormat strin
 		return responses.BuildRequest(upstreamModel, sourceFormat, sourceBody, ts)
 	}
 	return nil, errclass.Translation("unsupported route")
+}
+
+// logSkippedResponsesItems surfaces the CPA-parity skip of unmapped
+// Responses input item types (execution records replayed from another
+// backend's turn). Debug-only, digest-safe: crossing the log surface are
+// the bare type strings, never item content.
+func (m *Manager) logSkippedResponsesItems(sourceFormat string, sourceBody []byte) {
+	if sourceFormat != "openai-response" {
+		return
+	}
+	skipped := shared.SkippedResponsesItemTypes(sourceBody)
+	if len(skipped) == 0 {
+		return
+	}
+	_ = m.bridge.Log("debug", "ollama responses input items skipped (unmapped types)", map[string]any{"types": skipped})
 }
 
 // upstreamAuthHeaders builds the FR-007 upstream headers. Stream requests also
@@ -311,6 +327,7 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 	if eErr != nil {
 		return classEnvelope(eErr), nil
 	}
+	m.logSkippedResponsesItems(req.SourceFormat, req.OriginalRequest)
 
 	url := catalog.JoinUpstreamURL(res.cfg.BaseURL, res.endpoint)
 	debugTrace("executor sending stream url=%s body_len=%d", url, len(upstreamBody))

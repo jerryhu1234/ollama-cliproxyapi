@@ -401,11 +401,11 @@ func fromResponses(upstreamModel string, body []byte, ts *pluginapi.ThinkingSupp
 					blocks = append(blocks, textBlock(text))
 				}
 				for _, img := range images {
-					src, eErr := shared.ImageSource(img.ImageURL)
+					imageSrc, eErr := shared.ImageSource(img.ImageURL)
 					if eErr != nil {
 						return nil, eErr
 					}
-					blocks = append(blocks, src)
+					blocks = append(blocks, imageSrc)
 				}
 				content = blocks
 			}
@@ -431,9 +431,10 @@ func fromResponses(upstreamModel string, body []byte, ts *pluginapi.ThinkingSupp
 		default:
 			// CPA request-path parity: unmapped input item types skip
 			// instead of rejecting (its claude translator tallies them and
-			// logs; this build path has no logger, so they drop silently).
-			// Execution records replayed from another backend's turn have
-			// no Anthropic block; content-bearing parts keep their checks.
+			// logs; this adapter cannot log, but the executor surfaces the
+			// skipped type names via the debug bridge). Execution records
+			// replayed from another backend's turn have no Anthropic block;
+			// content-bearing parts keep their checks.
 			continue
 		}
 	}
