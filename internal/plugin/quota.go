@@ -268,16 +268,32 @@ func (m *Manager) probeAccountIdentity(ctx context.Context, bridge *HostBridge, 
 		Body: []byte("{}"),
 	})
 	if err != nil || resp.StatusCode != http.StatusOK {
+		// Observability for the on-demand identity probe: a silent failure
+		// looks identical to "upstream reported no mailbox" and once did
+		// cost a whole day of diagnosis. Digest-safe fields only.
+		detail := ""
+		if err != nil {
+			detail = "transport error"
+		} else {
+			detail = apiErrorSuffix(resp.StatusCode, resp.Body)
+		}
+		_ = bridge.Log("debug", "ollama /api/me identity probe failed", map[string]any{
+			"status": http.StatusText(resp.StatusCode), "detail": detail,
+		})
 		return "", ""
 	}
 	var me accountMeResponse
 	if json.Unmarshal(resp.Body, &me) != nil {
+		_ = bridge.Log("debug", "ollama /api/me identity probe response invalid", nil)
 		return "", ""
 	}
 	email = strings.TrimSpace(me.Email)
 	label = email
 	if label == "" {
 		label = strings.TrimSpace(me.Name)
+	}
+	if email == "" && label == "" {
+		_ = bridge.Log("debug", "ollama /api/me identity probe returned no email or name", nil)
 	}
 	m.rememberAccountIdentity(key, email, label)
 	return email, label
