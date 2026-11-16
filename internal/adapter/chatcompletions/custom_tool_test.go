@@ -41,7 +41,10 @@ func TestResponsesCustomToolFormatAndInvalidNamespaceRejected(t *testing.T) {
 		`{"tools":[{"type":"custom","name":"x","format":{"type":"grammar","syntax":"lark"}}]}`,
 		`{"tools":[{"type":"custom","name":"x","format":{}}]}`,
 		`{"tools":[{"type":"namespace","name":"n","tools":[{"type":"namespace","name":"nested"}]}]}`,
-		`{"tools":[{"type":"namespace","name":"a","tools":[{"type":"function","name":"x"}]},{"type":"namespace","name":"b","tools":[{"type":"function","name":"x"}]}],"input":[{"type":"function_call","name":"x","arguments":"{}"}]}`,
+		// The once-rejected ambiguous-bare-call body moved to
+		// TestResponsesUndeclaredToolCallsPassthrough: call-site resolution
+		// is replay leniency (CPA parity) that also holds in strict mode,
+		// which only governs declaration-shape strictness.
 	} {
 		if _, e := BuildRequest("m", "openai-response", []byte(body), nil, "strict"); e == nil || e.StatusCode != 400 {
 			t.Fatalf("body %s error = %#v", body, e)

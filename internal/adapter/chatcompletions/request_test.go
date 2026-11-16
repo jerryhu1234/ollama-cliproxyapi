@@ -1029,3 +1029,38 @@ func TestFromClaudeToolImageRelocated(t *testing.T) {
 		t.Fatalf("image part = %v", img)
 	}
 }
+
+// Tool calls referencing declarations the request does not carry are
+// passed through upstream instead of rejected (CPA parity: canonicalName's
+// terminal fallback in responses_tool_index.go never fails). Clients that
+// prune the tool list while replaying history keep working; upstream
+// decides whether it recognizes the name.
+func TestResponsesUndeclaredToolCallsPassthrough(t *testing.T) {
+	// Namespaced call with no matching declaration.
+	m := mustBuild(t, "openai-response",
+		`{"input":[{"type":"function_call","call_id":"c1","namespace":"fs","name":"patch","arguments":"{}"}]}`, nil)
+	calls := m["messages"].([]any)[0].(map[string]any)["tool_calls"].([]any)
+	call := calls[0].(map[string]any)["function"].(map[string]any)
+	if call["name"] != "fs__patch" {
+		t.Fatalf("namespaced passthrough name = %v", call["name"])
+	}
+
+	// Bare name that two namespaces both declare: ambiguous, pass through.
+	m = mustBuild(t, "openai-response",
+		`{"tools":[{"type":"namespace","name":"a","tools":[{"type":"function","name":"same","parameters":{"type":"object"}}]},
+		  {"type":"namespace","name":"b","tools":[{"type":"function","name":"same","parameters":{"type":"object"}}]}],
+		 "input":[{"type":"function_call","call_id":"c1","name":"same","arguments":"{}"}]}`, nil)
+	amb := m["messages"].([]any)[0].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	if amb["name"] != "same" {
+		t.Fatalf("ambiguous bare passthrough name = %v", amb["name"])
+	}
+
+	// Undeclared custom call: emitted as a function call with the freeform
+	// {"input": string} transport (CPA wraps it likewise).
+	m = mustBuild(t, "openai-response",
+		`{"input":[{"type":"custom_tool_call","call_id":"c1","name":"exec","input":"text(1);"}]}`, nil)
+	cust := m["messages"].([]any)[0].(map[string]any)["tool_calls"].([]any)[0].(map[string]any)["function"].(map[string]any)
+	if cust["name"] != "exec" || cust["arguments"] != `{"input":"text(1);"}` {
+		t.Fatalf("custom passthrough = %v", cust)
+	}
+}

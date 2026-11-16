@@ -1679,6 +1679,32 @@ func (c ResponsesToolContext) ResolveCall(namespace, name string) (ResponsesTool
 	return ResponsesToolIdentity{}, unsupportedResponsesTool("Responses tool call does not match a declaration")
 }
 
+// ResolveCallPassthrough is the CPA-parity call-name ladder: a call whose
+// declaration is missing never fails, the name passes through upstream
+// (canonicalName's terminal fallback in CPA's responses_tool_index.go).
+// Declared identities win their chat name; namespaced passthrough keeps
+// this repo's ns__name convention. Alias-avoidance (CPA's avoidAlias) is
+// unreachable because declaration-side collision rejection already ensures
+// a passthrough candidate cannot equal a declared chat name.
+func (c ResponsesToolContext) ResolveCallPassthrough(namespace, name string) string {
+	if id, ok := c.byIdentity[namespace+"\x00"+name]; ok {
+		return id.ChatName
+	}
+	if namespace == "" {
+		if c.localCount[name] == 1 {
+			for _, id := range c.byIdentity {
+				if id.Name == name {
+					return id.ChatName
+				}
+			}
+		}
+		// Ambiguous or undeclared bare names pass through bare: no
+		// namespace exists to qualify with, and upstream owns the verdict.
+		return name
+	}
+	return namespace + "__" + name
+}
+
 func (c ResponsesToolContext) ResolveChatName(name string) (ResponsesToolIdentity, bool) {
 	id, ok := c.byChatName[name]
 	return id, ok

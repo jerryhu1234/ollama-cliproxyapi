@@ -65,6 +65,42 @@ func TestBuildResponsesToolContextRejectsDuplicateIdentityWithDifferentKind(t *t
 
 func boolPtr(v bool) *bool { return &v }
 
+// TestResolveCallPassthrough asserts the CPA-parity tool-call name ladder:
+// a call referencing a missing declaration never fails, it passes the name
+// through upstream (canonicalName's terminal fallback in
+// responses_tool_index.go). Declared identities still win their chat name;
+// namespace passthrough keeps this repo's ns__name convention. The
+// alias-avoid ladder step is unreachable here because build-time collision
+// rejection already guarantees a passthrough candidate cannot equal a
+// declared chat name.
+func TestResolveCallPassthrough(t *testing.T) {
+	req := &ResponsesRequest{Tools: []RespTool{
+		{Type: "namespace", Name: "a", Tools: []RespTool{{Type: "function", Name: "same"}}},
+		{Type: "namespace", Name: "b", Tools: []RespTool{{Type: "function", Name: "same"}}},
+		{Type: "function", Name: "flat"},
+	}}
+	ctx, _, e := BuildResponsesToolContext(req, "chat")
+	if e != nil {
+		t.Fatal(e)
+	}
+	if got := ctx.ResolveCallPassthrough("", "flat"); got != "flat" {
+		t.Errorf("declared flat = %q, want flat", got)
+	}
+	if got := ctx.ResolveCallPassthrough("a", "same"); got != "a__same" {
+		t.Errorf("declared namespaced = %q, want a__same", got)
+	}
+	if got := ctx.ResolveCallPassthrough("", "same"); got != "same" {
+		t.Errorf("ambiguous bare = %q, want the bare name", got)
+	}
+	if got := ctx.ResolveCallPassthrough("z", "undeclared"); got != "z__undeclared" {
+		t.Errorf("undeclared namespace = %q, want z__undeclared", got)
+	}
+	empty := emptyResponsesToolContext()
+	if got := empty.ResolveCallPassthrough("ns", "n"); got != "ns__n" {
+		t.Errorf("empty context = %q, want ns__n", got)
+	}
+}
+
 func TestResponsesFormatRoundTripPreservesRawSchema(t *testing.T) {
 	raw := json.RawMessage(`{"type":"json_schema","name":"n","description":"d","strict":false,"schema":{"type":"object","properties":{"n":{"const":900719925474099312345}}}}`)
 	chat, e := ResponsesTextFormatToChat(raw)

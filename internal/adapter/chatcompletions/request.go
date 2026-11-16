@@ -481,10 +481,9 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 				return nil, shared.ValidateRole(item.Role, EndpointPath)
 			}
 		case "function_call":
-			chatName, resolveErr := responsesCallChatName(toolContext, len(chatTools), item.Namespace, item.Name)
-			if resolveErr != nil {
-				return nil, resolveErr
-			}
+			// CPA parity: undeclared or ambiguous identities pass the name
+			// through upstream instead of rejecting the request.
+			chatName := toolContext.ResolveCallPassthrough(item.Namespace, item.Name)
 			tc := shared.CCToolCall{ID: item.CallID, Type: "function"}
 			tc.Function.Name = chatName
 			tc.Function.Arguments = shared.DefaultArgs(item.Arguments)
@@ -501,15 +500,11 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 				Role: "assistant", ToolCalls: []shared.CCToolCall{tc},
 			})
 		case "custom_tool_call":
-			identity, resolveErr := toolContext.ResolveCall(item.Namespace, item.Name)
-			if resolveErr != nil {
-				return nil, resolveErr
-			}
-			if identity.Kind != "custom" {
-				return nil, &errclass.Error{Class: errclass.ClassUnsupported, StatusCode: 400, Message: "custom tool call does not match a custom declaration"}
-			}
+			// CPA parity: the declaration kind is not checked at the call
+			// site; the call emits as a function call with the freeform
+			// {"input": string} transport regardless of how it was declared.
 			tc := shared.CCToolCall{ID: item.CallID, Type: "function"}
-			tc.Function.Name = identity.ChatName
+			tc.Function.Name = toolContext.ResolveCallPassthrough(item.Namespace, item.Name)
 			tc.Function.Arguments = shared.WrapCustomToolInput(item.Input)
 			if n := len(out.Messages); n > 0 {
 				last := &out.Messages[n-1]
@@ -574,17 +569,6 @@ func isCPAIgnoredResponsesItem(kind string) bool {
 		return true
 	}
 	return false
-}
-
-func responsesCallChatName(ctx shared.ResponsesToolContext, declarationCount int, namespace, name string) (string, *errclass.Error) {
-	identity, eErr := ctx.ResolveCall(namespace, name)
-	if eErr == nil {
-		return identity.ChatName, nil
-	}
-	if namespace == "" && !strings.Contains(eErr.Message, "ambiguous") {
-		return name, nil // historical flat function call without declarations
-	}
-	return "", eErr
 }
 
 func responsesStreamOptions(raw json.RawMessage) (json.RawMessage, *errclass.Error) {
