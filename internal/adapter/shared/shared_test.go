@@ -1691,6 +1691,20 @@ func TestResponsesRequestDecodeHelpers(t *testing.T) {
 		t.Errorf("bad instructions = %v", eErr)
 	}
 
+	// A single object input normalizes to a one-item array: clients that
+	// forget the array wrapper still deliver a well-formed item, and the
+	// content survives instead of being rejected (no silent drop, FR-005).
+	var objIn ResponsesRequest
+	if err := json.Unmarshal([]byte(
+		`{"input":{"type":"message","role":"user","content":"hi"}}`), &objIn); err != nil {
+		t.Fatal(err)
+	}
+	items, eErr = objIn.DecodeInputItems()
+	if eErr != nil || len(items) != 1 || items[0].Type != "message" ||
+		items[0].Role != "user" || string(items[0].Content) != `"hi"` {
+		t.Errorf("object input = %+v, %v", items, eErr)
+	}
+
 	var badIn ResponsesRequest
 	if err := json.Unmarshal([]byte(`{"input":{"x":1}}`), &badIn); err != nil {
 		t.Fatal(err)

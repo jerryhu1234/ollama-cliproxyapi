@@ -1464,8 +1464,21 @@ func (r *ResponsesRequest) DecodeInputItems() ([]RespItem, *errclass.Error) {
 		return []RespItem{{Type: "message", Role: "user", Content: r.Input}}, nil
 	}
 	var items []RespItem
-	if err := json.Unmarshal(r.Input, &items); err != nil {
-		return nil, errclass.Translation("input must be a string or an array of items: " + err.Error())
+	outerErr := json.Unmarshal(r.Input, &items)
+	if outerErr != nil {
+		// A single object normalizes to a one-item array: clients that
+		// forget the array wrapper still deliver a usable item, and the
+		// content survives instead of being rejected (no silent drop,
+		// FR-005 — this is strictly safer than CPA's gjson leniency,
+		// which silently ignores a non-string non-array input). An
+		// object without any item identity (type or role) is not an
+		// item, so it keeps the descriptive failure below.
+		var one RespItem
+		if err := json.Unmarshal(r.Input, &one); err != nil ||
+			(one.Type == "" && one.Role == "") {
+			return nil, errclass.Translation("input must be a string or an array of items: " + outerErr.Error())
+		}
+		items = []RespItem{one}
 	}
 	return items, nil
 }
