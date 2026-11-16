@@ -581,15 +581,30 @@ func TestResponsesErrors(t *testing.T) {
 			t.Errorf("%s: want ClassTranslation, got %+v", c.name, eErr)
 		}
 	}
-	// Unknown roles, part types, and input item types are
-	// unsupported_protocol_or_parameter (FR-009 kernel), not translation failures.
+	// Unknown roles and part types are unsupported_protocol_or_parameter
+	// (FR-009 kernel), not translation failures. Unknown input item types
+	// are NOT: CPA skips unmapped types, so replayed execution records
+	// never block the request.
 	for _, c := range []struct{ name, body string }{
 		{"unknown message role", `{"input":[{"type":"message","role":"tool","content":"x"}]}`},
 		{"user item bad part", `{"input":[{"type":"message","role":"user","content":[{"type":"audio"}]}]}`},
-		{"unknown item type", `{"input":[{"type":"web_search_call"}]}`},
 	} {
 		if _, eErr := respReq(t, c.body); eErr == nil || eErr.Class != errclass.ClassUnsupported {
 			t.Errorf("%s: want ClassUnsupported, got %+v", c.name, eErr)
+		}
+	}
+	for _, c := range []struct{ typ, extra string }{
+		{"local_shell_call", `,"action":{"command":"ls"}`},
+		{"image_generation_call", `,"result":"data:image/png;base64,AAA"`},
+		{"unknown_future_type", ``},
+	} {
+		m, eErr := respReq(t, `{"input":[{"type":"message","role":"user","content":"hi"},{"type":"`+c.typ+`"`+c.extra+`}]}`)
+		if eErr != nil {
+			t.Errorf("item type %s: unexpected error %+v", c.typ, eErr)
+			continue
+		}
+		if msgs := m["messages"].([]any); len(msgs) != 1 {
+			t.Errorf("item type %s: want 1 message (item skipped), got %d", c.typ, len(msgs))
 		}
 	}
 	// A non-function tool type is unsupported_protocol_or_parameter (FR-009).

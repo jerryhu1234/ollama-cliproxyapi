@@ -1219,11 +1219,6 @@ func TestResponseStatusInverseKernels(t *testing.T) {
 		eErr.Message != `unsupported content block type "audio" for /v1/chat/completions` {
 		t.Errorf("UnsupportedPartType = %v", eErr)
 	}
-	eErr = UnsupportedInputItemType("web_search")
-	if eErr == nil || eErr.Class != errclass.ClassUnsupported || eErr.StatusCode != 400 ||
-		eErr.Message != `unsupported Responses input item type "web_search"` {
-		t.Errorf("UnsupportedInputItemType = %v", eErr)
-	}
 }
 
 // ThinkingEnabled gates on presence AND the "enabled" type: nil and any

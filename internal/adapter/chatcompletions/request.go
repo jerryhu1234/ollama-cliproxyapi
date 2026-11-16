@@ -534,10 +534,13 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 			// Declaration carrier consumed by BuildResponsesToolContext; it is
 			// not conversational input and must not become a message.
 		default:
-			if compatibility != "strict" && isCPAIgnoredResponsesItem(item.Type) {
-				continue
-			}
-			return nil, shared.UnsupportedInputItemType(item.Type)
+			// CPA request-path parity: unmapped input item types skip
+			// instead of rejecting (its default only resets merge state).
+			// These are execution records from another backend's turn
+			// (Codex shell calls, image generation, future builtin types):
+			// no CC representation exists, and replay must not block the
+			// request. Content-bearing parts keep their strict checks.
+			continue
 		}
 	}
 
@@ -559,14 +562,6 @@ func hasAdditionalToolDeclarations(input json.RawMessage) bool {
 		if item.Type == "additional_tools" && len(item.Tools) > 0 {
 			return true
 		}
-	}
-	return false
-}
-
-func isCPAIgnoredResponsesItem(kind string) bool {
-	switch kind {
-	case "code_interpreter_call", "web_search_call", "file_search_call", "computer_call", "computer_call_output":
-		return true
 	}
 	return false
 }

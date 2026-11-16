@@ -2159,18 +2159,6 @@ func NormalizeResponsesItemType(item RespItem) string {
 	return ""
 }
 
-// UnsupportedInputItemType reports an unrecognized Responses input item type
-// (ClassUnsupported; FR-005 explicit policy). HTTP 400 so the host does not
-// treat a client-body problem as a retryable upstream failure and burn the
-// rest of the key pool.
-func UnsupportedInputItemType(itemType string) *errclass.Error {
-	return &errclass.Error{
-		Class:      errclass.ClassUnsupported,
-		Message:    fmt.Sprintf("unsupported Responses input item type %q", itemType),
-		StatusCode: 400,
-	}
-}
-
 // IsContentPartType reports whether an OpenAI-style content part type is
 // accepted, covering both Chat Completions names (text, image_url) and
 // their Responses-flavored aliases (input_text, output_text, input_image)

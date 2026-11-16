@@ -429,7 +429,12 @@ func fromResponses(upstreamModel string, body []byte, ts *pluginapi.ThinkingSupp
 				})
 			}
 		default:
-			return nil, shared.UnsupportedInputItemType(item.Type)
+			// CPA request-path parity: unmapped input item types skip
+			// instead of rejecting (its claude translator tallies them and
+			// logs; this build path has no logger, so they drop silently).
+			// Execution records replayed from another backend's turn have
+			// no Anthropic block; content-bearing parts keep their checks.
+			continue
 		}
 	}
 	b.flush()

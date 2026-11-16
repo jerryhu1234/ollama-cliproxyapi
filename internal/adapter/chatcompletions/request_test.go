@@ -706,12 +706,14 @@ func TestBuildRequestResponsesErrors(t *testing.T) {
 			}
 		})
 	}
-	// Unknown roles, content part types, and input item types are
+	// Unknown roles and content part types are
 	// unsupported_protocol_or_parameter (FR-009 kernel), not translation.
+	// Unknown input item types are NOT a failure: CPA skips them (its
+	// request-path default only resets state), so session bookkeeping items
+	// replayed from another backend's execution never block the request.
 	for _, tc := range []struct{ name, body string }{
 		{"unsupported role", `{"input":[{"type":"message","role":"robot","content":"x"}]}`},
 		{"unsupported part type", `{"input":[{"type":"message","role":"user","content":[{"type":"audio"}]}]}`},
-		{"unsupported item type", `{"input":[{"type":"web_search"}]}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			_, eErr := BuildRequest("m", "openai-response", []byte(tc.body), nil)
@@ -720,8 +722,38 @@ func TestBuildRequestResponsesErrors(t *testing.T) {
 			}
 		})
 	}
+	// Builtin execution-record types (Codex shell, image generation) and
+	// arbitrary unknown types skip instead of rejecting — CPA parity that
+	// holds in every compatibility mode.
+	for _, tc := range []struct {
+		name, typ string
+		extra     string
+	}{
+		{"local shell call", "local_shell_call", `,"action":{"command":"ls"}`},
+		{"image generation call", "image_generation_call", `,"result":"data:image/png;base64,AAA"`},
+		{"unknown type", "brand_new_future_type", ``},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := `{"input":[{"type":"message","role":"user","content":"hi"},{"type":"` + tc.typ + `"` + tc.extra + `},{"type":"message","role":"user","content":"bye"}]}`
+			m := mustBuild(t, "openai-response", body, nil)
+			msgs := m["messages"].([]any)
+			if len(msgs) != 2 {
+				t.Fatalf("item type %q not skipped: %d messages", tc.typ, len(msgs))
+			}
+		})
+	}
+	// Strict mode keeps the same replay leniency.
+	out, eErr := BuildRequest("m", "openai-response", []byte(`{"input":[{"type":"local_shell_call","action":{}}]}`), nil, "strict")
+	if eErr != nil {
+		t.Fatalf("strict mode unexpected error: %+v", eErr)
+	}
+	if m := decodeOut(t, out, nil)["messages"]; m != nil {
+		if msgs, ok := m.([]any); !ok || len(msgs) != 0 {
+			t.Fatalf("strict mode skipped wrong: %v", m)
+		}
+	}
 	// A non-function tool type is unsupported_protocol_or_parameter (FR-009).
-	_, eErr := BuildRequest("m", "openai-response", []byte(`{"tools":[{"type":"web_search"}]}`), nil, "strict")
+	_, eErr = BuildRequest("m", "openai-response", []byte(`{"tools":[{"type":"web_search"}]}`), nil, "strict")
 	if eErr == nil || eErr.Class != errclass.ClassUnsupported {
 		t.Fatalf("unsupported tool type: want ClassUnsupported, got %+v", eErr)
 	}
