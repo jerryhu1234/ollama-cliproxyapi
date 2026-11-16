@@ -387,12 +387,30 @@ func fromResponses(upstreamModel string, body []byte, ts *pluginapi.ThinkingSupp
 				"type": "tool_use", "id": item.CallID, "name": item.Name, "input": input,
 			})
 		case "function_call_output":
-			text, eErr := shared.FunctionCallOutputText(item.Output)
+			text, images, eErr := shared.FunctionCallOutputContent(item.Output)
 			if eErr != nil {
 				return nil, eErr
 			}
+			// The Anthropic tool_result content array natively carries image
+			// blocks (same shape the CC-source "tool" branch below keeps), so
+			// no relocation message is needed on this route.
+			content := any(text)
+			if len(images) > 0 {
+				blocks := make([]anthropicBlock, 0, len(images)+1)
+				if text != "" {
+					blocks = append(blocks, textBlock(text))
+				}
+				for _, img := range images {
+					src, eErr := shared.ImageSource(img.ImageURL)
+					if eErr != nil {
+						return nil, eErr
+					}
+					blocks = append(blocks, src)
+				}
+				content = blocks
+			}
 			b.add("user:tool", "user", anthropicBlock{
-				"type": "tool_result", "tool_use_id": item.CallID, "content": text,
+				"type": "tool_result", "tool_use_id": item.CallID, "content": content,
 			})
 		case "reasoning":
 			// Best-effort: keep summary text as a thinking block;

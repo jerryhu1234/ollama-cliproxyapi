@@ -11,7 +11,6 @@ package responses
 
 import (
 	"encoding/json"
-	"fmt"
 	"slices"
 	"strings"
 
@@ -84,6 +83,32 @@ func textPart(role, text string) map[string]any {
 
 func imagePart(url string) map[string]any {
 	return map[string]any{"type": "input_image", "image_url": url}
+}
+
+// imageURLParts extracts the URLs carried by image parts emitted by
+// contentParts, in part order.
+func imageURLParts(parts []map[string]any) []string {
+	var urls []string
+	for _, p := range parts {
+		if typ, _ := p["type"].(string); typ == "input_image" || typ == "image_url" {
+			if u, _ := p["image_url"].(string); u != "" {
+				urls = append(urls, u)
+			}
+		}
+	}
+	return urls
+}
+
+// toolImageRelocationItem renders the user-level carrier for images
+// relocated out of tool results: the note part first, then the images
+// (Responses wire shape). A function_call_output carries text only, so
+// an image has no carrier there; the nearest user turn does.
+func toolImageRelocationItem(imageURLs []string) map[string]any {
+	parts := []map[string]any{textPart("user", shared.ToolResultImageNote)}
+	for _, u := range imageURLs {
+		parts = append(parts, imagePart(u))
+	}
+	return msgItem("user", parts)
 }
 
 // respToolChoice renders a shared.DecodeToolChoice kind into the Responses
@@ -258,17 +283,16 @@ func fromChatCompletions(upstreamModel string, body []byte, ts *pluginapi.Thinki
 			if eErr != nil {
 				return nil, eErr
 			}
-			for _, p := range parts {
-				if typ, _ := p["type"].(string); typ != "input_text" && typ != "output_text" {
-					return nil, errclass.Translation(fmt.Sprintf(
-						"unsupported tool content part type %q; function_call_output carries text only", typ))
-				}
-			}
 			req.Input = append(req.Input, map[string]any{
 				"type":    "function_call_output",
 				"call_id": m.ToolCallID,
 				"output":  shared.JoinTexts(parts),
 			})
+			// Images cannot ride a function_call_output; the user carrier
+			// directly after the tool turn receives them (FR-005).
+			if urls := imageURLParts(parts); len(urls) > 0 {
+				req.Input = append(req.Input, toolImageRelocationItem(urls))
+			}
 		default:
 			return nil, shared.ValidateRole(m.Role, EndpointPath)
 		}
@@ -388,7 +412,7 @@ func fromClaudeMessages(upstreamModel string, body []byte, ts *pluginapi.Thinkin
 				})
 			case "tool_result":
 				flush()
-				output, eErr := shared.ToolResultText(blk.Result, "function_call_output carries text only")
+				output, images, eErr := shared.ToolResultContent(blk.Result, "function_call_output carries text only")
 				if eErr != nil {
 					return nil, eErr
 				}
@@ -400,6 +424,15 @@ func fromClaudeMessages(upstreamModel string, body []byte, ts *pluginapi.Thinkin
 					"call_id": blk.CallID,
 					"output":  output,
 				})
+				// Images cannot ride a function_call_output; the user carrier
+				// directly after the tool turn receives them (FR-005).
+				if len(images) > 0 {
+					urls := make([]string, 0, len(images))
+					for _, img := range images {
+						urls = append(urls, img.ImageURL)
+					}
+					req.Input = append(req.Input, toolImageRelocationItem(urls))
+				}
 			case "thinking", "redacted_thinking":
 				// omitted per the FR-005 policy in the doc comment
 			default:

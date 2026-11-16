@@ -937,3 +937,95 @@ func TestClaudeSourceStreamOptionsUsageInjection(t *testing.T) {
 		t.Fatalf("non-streaming claude request must not carry stream_options: %s", out)
 	}
 }
+
+// Tool-result images are relocated, not rejected: the text stays on the
+// tool message and the image moves into a following user message signed
+// with shared.ToolResultImageNote (the pass-through philosophy of the
+// cross-protocol translators, adapted to CC's text-only tool field).
+func TestFromResponsesToolImageRelocated(t *testing.T) {
+	out, eErr := BuildRequest("m", "openai-response", []byte(`{"input":[
+		{"type":"message","role":"user","content":"hi"},
+		{"type":"function_call","call_id":"c1","name":"snap","arguments":"{}"},
+		{"type":"function_call_output","call_id":"c1","output":[
+			{"type":"text","text":"shot"},
+			{"type":"input_image","image_url":"https://x/i.png"}]}]}`), nil)
+	if eErr != nil {
+		t.Fatalf("unexpected error: %v", eErr)
+	}
+	msgs := decodeOut(t, out, nil)["messages"].([]any)
+	var toolMsg, userMsg map[string]any
+	var toolIndex int
+	for i, raw := range msgs {
+		m := raw.(map[string]any)
+		switch m["role"] {
+		case "tool":
+			toolMsg = m
+			toolIndex = i
+		case "user":
+			if userMsg == nil && i == toolIndex+1 {
+				userMsg = m
+			}
+		}
+	}
+	if toolMsg == nil || toolMsg["content"] != "shot" {
+		t.Fatalf("tool message = %v, want content \"shot\"", toolMsg)
+	}
+	if userMsg == nil {
+		t.Fatal("relocated user message missing")
+	}
+	parts := userMsg["content"].([]any)
+	note := parts[0].(map[string]any)
+	if note["type"] != "text" || note["text"] != shared.ToolResultImageNote {
+		t.Fatalf("note part = %v", note)
+	}
+	img := parts[1].(map[string]any)
+	if img["type"] != "image_url" || img["image_url"].(map[string]any)["url"] != "https://x/i.png" {
+		t.Fatalf("image part = %v", img)
+	}
+}
+
+// Claude-source tool_result images get the same relocation on the CC route.
+func TestFromClaudeToolImageRelocated(t *testing.T) {
+	out, eErr := BuildRequest("m", "claude", []byte(`{"max_tokens":10,"messages":[
+		{"role":"user","content":"hi"},
+		{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"snap","input":{}}]},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"t","content":[
+				{"type":"text","text":"shot"},
+				{"type":"image","source":{"type":"url","url":"https://x/i.png"}}]}]}]}`), nil)
+	if eErr != nil {
+		t.Fatalf("unexpected error: %v", eErr)
+	}
+	msgs := decodeOut(t, out, nil)["messages"].([]any)
+	var toolMsg, userMsg map[string]any
+	var toolIndex int
+	for i, raw := range msgs {
+		m := raw.(map[string]any)
+		switch m["role"] {
+		case "tool":
+			if m["tool_call_id"] == "t" {
+				toolMsg = m
+				toolIndex = i
+			}
+		case "user":
+			if userMsg == nil && i == toolIndex+1 {
+				userMsg = m
+			}
+		}
+	}
+	if toolMsg == nil || toolMsg["content"] != "shot" {
+		t.Fatalf("tool message = %v, want content \"shot\"", toolMsg)
+	}
+	if userMsg == nil {
+		t.Fatal("relocated user message missing")
+	}
+	parts := userMsg["content"].([]any)
+	note := parts[0].(map[string]any)
+	if note["type"] != "text" || note["text"] != shared.ToolResultImageNote {
+		t.Fatalf("note part = %v", note)
+	}
+	img := parts[1].(map[string]any)
+	if img["type"] != "image_url" || img["image_url"].(map[string]any)["url"] != "https://x/i.png" {
+		t.Fatalf("image part = %v", img)
+	}
+}

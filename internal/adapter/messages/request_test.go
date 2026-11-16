@@ -23,6 +23,16 @@ func decodeReq(t *testing.T, body []byte) map[string]any {
 	return m
 }
 
+// asBlocks accepts either wire shape a message content field can take
+// (plain string or block array), returning an empty slice for strings so
+// callers scanning for one block type can iterate uniformly.
+func asBlocks(content any) []any {
+	if blocks, ok := content.([]any); ok {
+		return blocks
+	}
+	return nil
+}
+
 func TestAuthHeaders(t *testing.T) {
 	h := AuthHeaders("secret-key")
 	// Ollama's Anthropic-compatible endpoint accepts Bearer only; x-api-key
@@ -921,5 +931,51 @@ func TestParallelFalseNoneStillUnsupported(t *testing.T) { // row 7
 	if eErr == nil || eErr.Class != errclass.ClassUnsupported ||
 		!strings.Contains(eErr.Message, `"none"`) {
 		t.Fatalf("err = %v", eErr)
+	}
+}
+
+// Tool-result images stay inside the Anthropic tool_result content array
+// (the protocol natively carries image blocks there, matching the
+// CC-source "tool" branch above); no relocation message is needed.
+func TestFromResponsesToolResultImageBlocks(t *testing.T) {
+	out, eErr := BuildRequest("minimax", "openai-response", []byte(`{"input":[
+		{"type":"message","role":"user","content":"hi"},
+		{"type":"function_call","call_id":"c1","name":"snap","arguments":"{}"},
+		{"type":"function_call_output","call_id":"c1","output":[
+			{"type":"text","text":"shot"},
+			{"type":"input_image","image_url":"https://x/i.png"}]}]}`), nil)
+	if eErr != nil {
+		t.Fatalf("unexpected error: %v", eErr)
+	}
+	m := decodeReq(t, out)
+	msgs := m["messages"].([]any)
+	var tr map[string]any
+	for _, raw := range msgs {
+		msg := raw.(map[string]any)
+		for _, rblk := range asBlocks(msg["content"]) {
+			blk := rblk.(map[string]any)
+			if blk["type"] == "tool_result" && blk["tool_use_id"] == "c1" {
+				tr = blk
+			}
+		}
+	}
+	if tr == nil {
+		t.Fatal("tool_result block missing")
+	}
+	content, ok := tr["content"].([]any)
+	if !ok || len(content) != 2 {
+		t.Fatalf("tool_result content = %v, want a two-block array", tr["content"])
+	}
+	text := content[0].(map[string]any)
+	if text["type"] != "text" || text["text"] != "shot" {
+		t.Fatalf("text block = %v", text)
+	}
+	img := content[1].(map[string]any)
+	if img["type"] != "image" {
+		t.Fatalf("image block = %v", img)
+	}
+	src := img["source"].(map[string]any)
+	if src["type"] != "url" || src["url"] != "https://x/i.png" {
+		t.Fatalf("image source = %v", src)
 	}
 }

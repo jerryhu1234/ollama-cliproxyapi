@@ -618,25 +618,38 @@ func TestClaudeSystemText(t *testing.T) {
 	}
 }
 
-func TestToolResultText(t *testing.T) {
+func TestToolResultContent(t *testing.T) {
 	for _, raw := range []json.RawMessage{nil, json.RawMessage(`null`)} {
-		if got, _ := ToolResultText(raw, "n"); got != "" {
-			t.Errorf("absent content = %q", got)
+		if got, images, _ := ToolResultContent(raw, "n"); got != "" || images != nil {
+			t.Errorf("absent content = %q, %v", got, images)
 		}
 	}
-	if got, _ := ToolResultText(json.RawMessage(`"plain"`), "n"); got != "plain" {
-		t.Errorf("string content = %q", got)
+	if got, images, _ := ToolResultContent(json.RawMessage(`"plain"`), "n"); got != "plain" || images != nil {
+		t.Errorf("string content = %q, %v", got, images)
 	}
-	got, eErr := ToolResultText(json.RawMessage(`[{"type":"text","text":"a"},{"type":"text","text":"b"}]`), "n")
-	if eErr != nil || got != "ab" {
-		t.Errorf("block array = %q, %v; want ab, nil", got, eErr)
+	got, images, eErr := ToolResultContent(json.RawMessage(`[{"type":"text","text":"a"},{"type":"text","text":"b"}]`), "n")
+	if eErr != nil || got != "ab" || images != nil {
+		t.Errorf("block array = %q, %v, %v; want ab, nil, nil", got, images, eErr)
 	}
-	if _, eErr := ToolResultText(json.RawMessage(`[{"type":"image","source":{}}]`), "tool messages carry text only"); eErr == nil ||
+	// Image blocks separate from the text so adapters can relocate them
+	// into a user-level carrier instead of rejecting the request.
+	got, images, eErr = ToolResultContent(json.RawMessage(`[{"type":"text","text":"see"},{"type":"image","source":{"type":"url","url":"https://x/i.png"}}]`), "n")
+	if eErr != nil || got != "see" || len(images) != 1 || images[0].ImageURL != "https://x/i.png" {
+		t.Errorf("url image block = %q, %v, %v", got, images, eErr)
+	}
+	got, images, eErr = ToolResultContent(json.RawMessage(`[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AAA"}}]`), "n")
+	if eErr != nil || got != "" || len(images) != 1 || images[0].ImageURL != "data:image/png;base64,AAA" {
+		t.Errorf("base64 image block = %q, %v, %v", got, images, eErr)
+	}
+	if _, _, eErr := ToolResultContent(json.RawMessage(`[{"type":"document","source":{"type":"text"}}]`), "tool messages carry text only"); eErr == nil ||
 		eErr.Class != errclass.ClassTranslation ||
-		eErr.Message != `unsupported tool_result block type "image"; tool messages carry text only` {
-		t.Errorf("non-text block err = %+v", eErr)
+		eErr.Message != `unsupported tool_result block type "document"; tool messages carry text only` {
+		t.Errorf("non-text non-image block err = %+v", eErr)
 	}
-	if _, eErr := ToolResultText(json.RawMessage(`42`), "n"); eErr == nil || eErr.Class != errclass.ClassTranslation {
+	if _, _, eErr := ToolResultContent(json.RawMessage(`[{"type":"image","source":{}}]`), "n"); eErr == nil || eErr.Class != errclass.ClassTranslation {
+		t.Errorf("empty image source err = %+v", eErr)
+	}
+	if _, _, eErr := ToolResultContent(json.RawMessage(`42`), "n"); eErr == nil || eErr.Class != errclass.ClassTranslation {
 		t.Errorf("malformed content err = %+v", eErr)
 	}
 }
@@ -1696,12 +1709,47 @@ func TestResponsesRequestDecodeHelpers(t *testing.T) {
 	if eErr != nil || len(items) != 1 || items[0].Type != "function_call_output" {
 		t.Fatalf("array output input = %+v, %v", items, eErr)
 	}
-	got, eErr := FunctionCallOutputText(items[0].Output)
-	if eErr != nil || got != "ab" {
-		t.Fatalf("array output text = %q, %v", got, eErr)
+	got, images, eErr := FunctionCallOutputContent(items[0].Output)
+	if eErr != nil || got != "ab" || images != nil {
+		t.Fatalf("array output text = %q, %v, %v", got, images, eErr)
 	}
 }
 
+// TestFunctionCallOutputContent: tool outputs carry text inline; image
+// parts separate so adapters relocate them into a user-level carrier
+// (shared.ToolResultImageNote) instead of rejecting the request. Neither
+// text nor image may be silently dropped; anything else stays rejected.
+func TestFunctionCallOutputContent(t *testing.T) {
+	for _, raw := range []json.RawMessage{nil, json.RawMessage(`null`)} {
+		if got, images, _ := FunctionCallOutputContent(raw); got != "" || images != nil {
+			t.Errorf("absent output = %q, %v", got, images)
+		}
+	}
+	if got, images, _ := FunctionCallOutputContent(json.RawMessage(`"plain"`)); got != "plain" || images != nil {
+		t.Errorf("string output = %q, %v", got, images)
+	}
+	got, images, eErr := FunctionCallOutputContent(json.RawMessage(`[{"type":"input_text","text":"a"},{"type":"output_text","text":"b"}]`))
+	if eErr != nil || got != "ab" || images != nil {
+		t.Errorf("text parts = %q, %v, %v; want ab, nil, nil", got, images, eErr)
+	}
+	got, images, eErr = FunctionCallOutputContent(json.RawMessage(`[{"type":"text","text":"shot"},{"type":"input_image","image_url":"https://x/i.png"}]`))
+	if eErr != nil || got != "shot" || len(images) != 1 || images[0].ImageURL != "https://x/i.png" {
+		t.Errorf("inline image url = %q, %v, %v", got, images, eErr)
+	}
+	got, images, eErr = FunctionCallOutputContent(json.RawMessage(`[{"type":"text","text":"shot"},{"type":"image_url","image_url":{"url":"https://x/j.png"}}]`))
+	if eErr != nil || got != "shot" || len(images) != 1 || images[0].ImageURL != "https://x/j.png" {
+		t.Errorf("object image url = %q, %v, %v", got, images, eErr)
+	}
+	if _, _, eErr := FunctionCallOutputContent(json.RawMessage(`[{"type":"refusal","refusal":"x"}]`)); eErr == nil ||
+		eErr.Message != `unsupported tool content part type "refusal"; tool results carry text and images only` {
+		t.Errorf("non-image non-text part err = %+v", eErr)
+	}
+	if _, _, eErr := FunctionCallOutputContent(json.RawMessage(`42`)); eErr == nil || eErr.Class != errclass.ClassTranslation {
+		t.Errorf("malformed output err = %+v", eErr)
+	}
+}
+
+// TestToolResultErrorPrefix asserts the error-prefix marker shape.
 func TestToolResultErrorPrefix(t *testing.T) {
 	if ToolResultErrorPrefix != "[error] " {
 		t.Fatalf("ToolResultErrorPrefix = %q, want %q", ToolResultErrorPrefix, "[error] ")

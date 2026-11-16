@@ -545,7 +545,6 @@ func TestFromClaudeMessagesErrors(t *testing.T) {
 		{"image base64 source empty", `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64"}}]}]}`, errclass.ClassTranslation},
 		{"image unknown source type", `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"s3"}}]}]}`, errclass.ClassTranslation},
 		{"malformed tool_result payload", `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":42}]}]}`, errclass.ClassTranslation},
-		{"image inside tool_result rejected", `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"url","url":"https://x/i.png"}}]}]}]}`, errclass.ClassTranslation},
 		{"unsupported block type", `{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"text","text":"a"},{"type":"document","source":{"type":"text"}}]}]}`, errclass.ClassUnsupported},
 		{"malformed tool_choice", `{"max_tokens":10,"tool_choice":42}`, errclass.ClassTranslation},
 		{"unknown tool_choice type", `{"max_tokens":10,"tool_choice":{"type":"blowup"}}`, errclass.ClassTranslation},
@@ -556,13 +555,54 @@ func TestFromClaudeMessagesErrors(t *testing.T) {
 			wantErr(t, eErr, tc.class)
 		})
 	}
-	// The tool_result image rejection names the target field, mirroring
-	// the Chat Completions route's wording style — never silent loss.
-	_, eErr := BuildRequest("m", "claude", []byte(
-		`{"max_tokens":10,"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t","content":[{"type":"image","source":{"type":"url","url":"https://x/i.png"}}]}]}]}`), nil)
-	if eErr == nil || eErr.Class != errclass.ClassTranslation ||
-		!strings.Contains(eErr.Message, "function_call_output carries text only") {
-		t.Fatalf("tool_result image not rejected descriptively: %+v", eErr)
+}
+
+// Tool-result images no longer reject the request: the text stays on the
+// function_call_output and the image is relocated into a user message
+// signed with shared.ToolResultImageNote (the Ollama adaptation of the
+// cross-protocol translator's pass-through policy — images in tool
+// results are native only on protocols whose tool_result can carry them).
+func TestFromClaudeToolResultImageRelocated(t *testing.T) {
+	out, eErr := BuildRequest("m", "claude", []byte(`{"max_tokens":10,"messages":[
+		{"role":"user","content":"hi"},
+		{"role":"assistant","content":[{"type":"tool_use","id":"t","name":"snap","input":{}}]},
+		{"role":"user","content":[
+			{"type":"tool_result","tool_use_id":"t","content":[
+				{"type":"text","text":"shot"},
+				{"type":"image","source":{"type":"url","url":"https://x/i.png"}}]}]}]}`), nil)
+	if eErr != nil {
+		t.Fatalf("unexpected error: %v", eErr)
+	}
+	var fcItem, userItem map[string]any
+	var userIndex int
+	items := inputItems(t, decodeReq(t, out))
+	for i, raw := range items {
+		it := raw.(map[string]any)
+		switch it["type"] {
+		case "function_call_output":
+			if it["call_id"] == "t" {
+				fcItem = it
+			}
+		case "message":
+			if it["role"] == "user" && userItem == nil && i > 0 && items[i-1].(map[string]any)["type"] == "function_call_output" {
+				userItem = it
+				userIndex = i
+			}
+		}
+	}
+	if fcItem == nil || userItem == nil || userIndex < 0 {
+		t.Fatalf("missing items: fc=%v user=%v", fcItem, userItem)
+	}
+	if fcItem["output"] != "shot" {
+		t.Fatalf("output = %v, want the tool result text", fcItem["output"])
+	}
+	note := partMap(t, userItem, 0)
+	if note["type"] != "input_text" || note["text"] != shared.ToolResultImageNote {
+		t.Fatalf("note part = %v", note)
+	}
+	img := partMap(t, userItem, 1)
+	if img["type"] != "input_image" || img["image_url"] != "https://x/i.png" {
+		t.Fatalf("image part = %v", img)
 	}
 }
 
@@ -655,16 +695,52 @@ func TestRespToolChoiceKindsExhaustive(t *testing.T) {
 	}
 }
 
-// Images in Chat Completions tool results are rejected descriptively like
-// the claude leg's tool_result policy — never silently dropped (FR-005).
-func TestFromChatCompletionsImageInToolContentRejected(t *testing.T) {
-	_, eErr := BuildRequest("m", "openai", []byte(
-		`{"messages":[{"role":"tool","tool_call_id":"t","content":[
-			{"type":"text","text":"a"},
-			{"type":"image_url","image_url":{"url":"https://x/i.png"}}]}]}`), nil)
-	if eErr == nil || eErr.Class != errclass.ClassTranslation ||
-		!strings.Contains(eErr.Message, "function_call_output carries text only") {
-		t.Fatalf("tool image not rejected descriptively: %+v", eErr)
+// Images in Chat Completions tool results are relocated, not rejected: the
+// text stays on the function_call_output and the image moves into a user
+// message signed with shared.ToolResultImageNote — the same pass-through
+// philosophy the cross-protocol translators apply (CPA-native behavior),
+// adapted to tool fields that cannot carry images themselves.
+func TestFromChatCompletionsToolImageRelocated(t *testing.T) {
+	out, eErr := BuildRequest("m", "openai", []byte(
+		`{"messages":[{"role":"user","content":"hi"},
+			{"role":"assistant","tool_calls":[{"id":"t","type":"function","function":{"name":"snap","arguments":"{}"}}]},
+			{"role":"tool","tool_call_id":"t","content":[
+				{"type":"text","text":"a"},
+				{"type":"image_url","image_url":{"url":"https://x/i.png"}}]}]}`), nil)
+	if eErr != nil {
+		t.Fatalf("unexpected error: %v", eErr)
+	}
+	items := inputItems(t, decodeReq(t, out))
+	var fcItem, userItem map[string]any
+	for i, raw := range items {
+		it := raw.(map[string]any)
+		switch it["type"] {
+		case "function_call_output":
+			if it["call_id"] == "t" {
+				fcItem = it
+			}
+		case "message":
+			if it["role"] == "user" && userItem == nil && i > 0 && items[i-1].(map[string]any)["type"] == "function_call_output" {
+				userItem = it
+			}
+		}
+	}
+	if fcItem == nil {
+		t.Fatal("function_call_output item missing")
+	}
+	if fcItem["output"] != "a" {
+		t.Fatalf("output = %v, want the tool result text", fcItem["output"])
+	}
+	if userItem == nil {
+		t.Fatal("relocated user message missing")
+	}
+	note := partMap(t, userItem, 0)
+	if note["type"] != "input_text" || note["text"] != shared.ToolResultImageNote {
+		t.Fatalf("note part = %v", note)
+	}
+	img := partMap(t, userItem, 1)
+	if img["type"] != "input_image" || img["image_url"] != "https://x/i.png" {
+		t.Fatalf("image part = %v", img)
 	}
 }
 

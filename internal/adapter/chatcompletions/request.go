@@ -228,12 +228,25 @@ func claudeToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSuppo
 	return encode(out), nil
 }
 
-// claudeResultText flattens tool_result content (string or text blocks)
-// into a tool-message string via the shared kernel; non-text blocks have
-// no tool-message equivalent and are rejected descriptively rather than
-// dropped (FR-005).
-func claudeResultText(content json.RawMessage) (string, *errclass.Error) {
-	return shared.ToolResultText(content, "tool messages carry text only")
+// claudeResultText flattens tool_result content (string or blocks) into a
+// tool-message string via the shared kernel, separating image blocks for
+// relocation; non-text non-image blocks are rejected descriptively rather
+// than dropped (FR-005).
+func claudeResultText(content json.RawMessage) (string, []shared.ContentPart, *errclass.Error) {
+	return shared.ToolResultContent(content, "tool messages carry text only")
+}
+
+// toolImageFollowup renders the user-level carrier for images relocated out
+// of tool messages: the note part first, then the images in CC wire shape.
+// CC tool-role content is a plain string, so an image has no carrier there;
+// the nearest user turn does.
+func toolImageFollowup(images []shared.ContentPart) ccMessage {
+	parts := make([]ccContentPart, 0, len(images)+1)
+	parts = append(parts, ccContentPart{Type: "text", Text: shared.ToolResultImageNote})
+	for _, img := range images {
+		parts = append(parts, ccContentPart{Type: "image_url", ImageURL: &imageURLField{URL: img.ImageURL}})
+	}
+	return ccMessage{Role: "user", Content: parts}
 }
 
 // claudeUserMessages converts a user turn into Chat Completions messages:
@@ -265,7 +278,7 @@ func claudeUserMessages(m *shared.ClaudeMessageRecord) ([]ccMessage, *errclass.E
 		case "image":
 			parts = append(parts, ccContentPart{Type: "image_url", ImageURL: &imageURLField{URL: blk.URL}})
 		case "tool_result":
-			text, eErr := claudeResultText(blk.Result)
+			text, images, eErr := claudeResultText(blk.Result)
 			if eErr != nil {
 				return nil, eErr
 			}
@@ -278,6 +291,11 @@ func claudeUserMessages(m *shared.ClaudeMessageRecord) ([]ccMessage, *errclass.E
 			msgs = append(msgs, ccMessage{
 				Role: "tool", Content: text, ToolCallID: blk.CallID,
 			})
+			if len(images) > 0 {
+				// Images cannot ride a CC tool message; the user carrier
+				// directly after the tool turn receives them (FR-005).
+				msgs = append(msgs, toolImageFollowup(images))
+			}
 		default:
 			return nil, shared.UnsupportedPartType(blk.Kind, EndpointPath)
 		}
@@ -502,13 +520,18 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 			}
 			out.Messages = append(out.Messages, ccMessage{Role: "assistant", ToolCalls: []shared.CCToolCall{tc}})
 		case "function_call_output", "custom_tool_call_output":
-			text, eErr := shared.FunctionCallOutputText(item.Output)
+			text, images, eErr := shared.FunctionCallOutputContent(item.Output)
 			if eErr != nil {
 				return nil, eErr
 			}
 			out.Messages = append(out.Messages, ccMessage{
 				Role: "tool", Content: text, ToolCallID: item.CallID,
 			})
+			if len(images) > 0 {
+				// Images cannot ride a CC tool message; the user carrier
+				// directly after the tool turn receives them (FR-005).
+				out.Messages = append(out.Messages, toolImageFollowup(images))
+			}
 		case "reasoning":
 			// Historical reasoning items remain omitted unless a future lane
 			// implements CPA's full session reasoning reconstruction.

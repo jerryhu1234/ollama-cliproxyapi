@@ -550,71 +550,104 @@ func ClaudeSystemText(raw json.RawMessage) (string, *errclass.Error) {
 	return b.String(), nil
 }
 
-// FunctionCallOutputText flattens a Responses function_call_output.output
-// field into the string both Chat Completions and Messages tool results
-// already send upstream. The field is a JSON string or an array of text
-// parts (input_text, output_text, or text). Non-text parts are rejected
-// rather than dropped: function_call_output carries text only.
-func FunctionCallOutputText(raw json.RawMessage) (string, *errclass.Error) {
+// ToolResultImageNote is the leading text part of the user-level carrier
+// that receives images relocated out of tool results: tool fields in the
+// Chat Completions protocol carry text only, so adapters move the image
+// into the nearest user turn the model can see, marked with this note.
+const ToolResultImageNote = "[image from a tool result: tool-result fields carry text only]"
+
+// FunctionCallOutputContent flattens a Responses function_call_output.output
+// field: the text the tool-result field carries, plus any image parts
+// separated out for relocation (tool fields carrying images natively —
+// Anthropic tool_result — keep them in place; text-only fields get them
+// moved into a user message by the adapter). Text parts are input_text,
+// output_text, or text; image parts are input_image or image_url. Any other
+// part type is rejected rather than dropped: dropping turns content into
+// silence (FR-005).
+func FunctionCallOutputContent(raw json.RawMessage) (string, []ContentPart, *errclass.Error) {
 	if !HasContent(raw) {
-		return "", nil
+		return "", nil, nil
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return s, nil
+		return s, nil, nil
 	}
 	var parts []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type     string          `json:"type"`
+		Text     string          `json:"text"`
+		ImageURL json.RawMessage `json:"image_url"`
 	}
 	if err := json.Unmarshal(raw, &parts); err != nil {
-		return "", errclass.Translation("function_call_output.output must be a string or an array of text parts: " + err.Error())
+		return "", nil, errclass.Translation("function_call_output.output must be a string or an array of text parts: " + err.Error())
 	}
 	var b strings.Builder
+	var images []ContentPart
 	for _, p := range parts {
 		switch p.Type {
 		case "text", "input_text", "output_text":
 			b.WriteString(p.Text)
+		case "image_url", "input_image":
+			url, eErr := OpenAIImageURL(p.ImageURL)
+			if eErr != nil {
+				return "", nil, eErr
+			}
+			images = append(images, ContentPart{ImageURL: url})
 		default:
-			return "", errclass.Translation(fmt.Sprintf(
-				"unsupported tool content part type %q; function_call_output carries text only", p.Type))
+			return "", nil, errclass.Translation(fmt.Sprintf(
+				"unsupported tool content part type %q; tool results carry text and images only", p.Type))
 		}
 	}
-	return b.String(), nil
+	return b.String(), images, nil
 }
 
-// ToolResultText flattens Claude tool_result content (JSON string or text
-// block array) into one text string for the target protocol's tool-result
-// field. Non-text blocks have no textual representation and are rejected
-// descriptively rather than dropped (FR-005); targetNoun names the target
-// wire vocabulary so each serving route keeps its own wording ("tool
-// messages carry text only", "function_call_output carries text only").
-// One kernel serves both adapters so the flatten and rejection policy
+// ToolResultContent flattens a Claude tool_result content field: the text
+// the tool-result field carries, plus any image blocks separated out for
+// relocation (see ToolResultImageNote and FunctionCallOutputContent for
+// the relocation policy). Text blocks are type "text"; image blocks carry
+// an Anthropic image source (url or base64). Any other block type is
+// rejected descriptively rather than dropped (FR-005); targetNoun names
+// the target wire vocabulary so each serving route keeps its own wording.
+// One kernel serves all adapters so the flatten and rejection policy
 // cannot diverge again.
-func ToolResultText(raw json.RawMessage, targetNoun string) (string, *errclass.Error) {
+func ToolResultContent(raw json.RawMessage, targetNoun string) (string, []ContentPart, *errclass.Error) {
 	if !HasContent(raw) {
-		return "", nil
+		return "", nil, nil
 	}
 	var s string
 	if err := json.Unmarshal(raw, &s); err == nil {
-		return s, nil
+		return s, nil, nil
 	}
 	var blocks []struct {
-		Type string `json:"type"`
-		Text string `json:"text"`
+		Type   string `json:"type"`
+		Text   string `json:"text"`
+		Source struct {
+			Type      string `json:"type"`
+			URL       string `json:"url"`
+			MediaType string `json:"media_type"`
+			Data      string `json:"data"`
+		} `json:"source"`
 	}
 	if err := json.Unmarshal(raw, &blocks); err != nil {
-		return "", errclass.Translation("tool_result content must be a string or an array of blocks")
+		return "", nil, errclass.Translation("tool_result content must be a string or an array of blocks")
 	}
 	var b strings.Builder
+	var images []ContentPart
 	for _, blk := range blocks {
-		if blk.Type != "text" {
-			return "", errclass.Translation(fmt.Sprintf(
+		switch blk.Type {
+		case "text":
+			b.WriteString(blk.Text)
+		case "image":
+			url, eErr := ClaudeImageURL(blk.Source.Type, blk.Source.URL, blk.Source.MediaType, blk.Source.Data)
+			if eErr != nil {
+				return "", nil, eErr
+			}
+			images = append(images, ContentPart{ImageURL: url})
+		default:
+			return "", nil, errclass.Translation(fmt.Sprintf(
 				"unsupported tool_result block type %q; %s", blk.Type, targetNoun))
 		}
-		b.WriteString(blk.Text)
 	}
-	return b.String(), nil
+	return b.String(), images, nil
 }
 
 // ClaudeImageURL converts an Anthropic image block source into an image
@@ -1456,7 +1489,7 @@ type RespItem struct {
 	Status    string          `json:"status,omitempty"`
 	Tools     []RespTool      `json:"tools,omitempty"`
 	// Output is a JSON string or an array of text parts. Kept raw so either
-	// shape decodes; FunctionCallOutputText flattens it for upstream.
+	// shape decodes; FunctionCallOutputContent flattens it for upstream.
 	Output  json.RawMessage `json:"output,omitempty"`
 	Summary []struct {
 		Text string `json:"text"`
