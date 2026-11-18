@@ -379,7 +379,7 @@ func fromResponses(upstreamModel string, body []byte, ts *pluginapi.ThinkingSupp
 				return nil, shared.ValidateRole(item.Role, EndpointPath)
 			}
 		case "function_call":
-			input, eErr := shared.DecodeArgs(item.Arguments)
+			input, eErr := shared.DecodeArgs(string(item.Arguments))
 			if eErr != nil {
 				return nil, eErr
 			}

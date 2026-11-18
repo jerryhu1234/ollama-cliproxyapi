@@ -1908,3 +1908,37 @@ func TestSkippedResponsesItemTypes(t *testing.T) {
 		t.Errorf("bad body skipped = %v", got)
 	}
 }
+
+// TestDecodeInputItemsObjectArguments: client stacks that pre-encode
+// function-call arguments (or custom tool input) as a JSON *value* instead
+// of a string must not fail the whole array decode — CPA's gjson parity
+// turns such values into their canonical JSON text.
+func TestDecodeInputItemsObjectArguments(t *testing.T) {
+	var req ResponsesRequest
+	if err := json.Unmarshal([]byte(`{"input":[
+		{"type":"function_call","call_id":"c","name":"f","arguments":{"x":1}},
+		{"type":"custom_tool_call","call_id":"c2","name":"exec","input":{"cmd":"ls"}},
+		{"type":"function_call_output","call_id":"c3","output":{"text":"ok"}}]}`), &req); err != nil {
+		t.Fatal(err)
+	}
+	items, eErr := req.DecodeInputItems()
+	if eErr != nil || len(items) != 3 {
+		t.Fatalf("object arguments decode = %+v, %v", items, eErr)
+	}
+	if items[0].Arguments != `{"x":1}` {
+		t.Errorf("object arguments = %q, want canonical JSON text", items[0].Arguments)
+	}
+	if items[1].Input != `{"cmd":"ls"}` {
+		t.Errorf("object input = %q, want canonical JSON text", items[1].Input)
+	}
+	if string(items[2].Output) != `{"text":"ok"}` {
+		t.Errorf("object output = %q, want canonical JSON text", items[2].Output)
+	}
+	// A malformed (non-JSON-value) arguments field keeps the descriptive
+	// failure instead of panicking.
+	var bad ResponsesRequest
+	if err := json.Unmarshal([]byte(`{"input":[{"type":"function_call","arguments":}]}`), &bad); err == nil {
+		// The body itself is not valid JSON: unmarshalling must fail.
+		t.Errorf("malformed body unexpectedly decoded")
+	}
+}

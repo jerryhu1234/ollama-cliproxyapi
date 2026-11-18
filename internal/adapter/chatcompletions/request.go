@@ -523,7 +523,7 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 			chatName := toolContext.ResolveCallPassthrough(item.Namespace, item.Name)
 			tc := shared.CCToolCall{ID: item.CallID, Type: "function"}
 			tc.Function.Name = chatName
-			tc.Function.Arguments = shared.DefaultArgs(item.Arguments)
+			tc.Function.Arguments = shared.DefaultArgs(string(item.Arguments))
 			// Merge consecutive function_call items into one
 			// assistant message so multi-call turns round-trip.
 			if n := len(out.Messages); n > 0 {
@@ -542,7 +542,7 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 			// {"input": string} transport regardless of how it was declared.
 			tc := shared.CCToolCall{ID: item.CallID, Type: "function"}
 			tc.Function.Name = toolContext.ResolveCallPassthrough(item.Namespace, item.Name)
-			tc.Function.Arguments = shared.WrapCustomToolInput(item.Input)
+			tc.Function.Arguments = shared.WrapCustomToolInput(string(item.Input))
 			if n := len(out.Messages); n > 0 {
 				last := &out.Messages[n-1]
 				if last.Role == "assistant" && last.Content == nil {
@@ -578,9 +578,9 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 			// no CC representation exists, and replay must not block the
 			// request. Content-bearing parts keep their strict checks, and
 			// the executor logs the skipped type names via the debug
-			// bridge. Note: a future type carrying a non-string
-			// input/arguments field can still fail the array decode before
-			// reaching this switch.
+			// bridge. Object-shaped fields decode to canonical JSON text
+			// (FlexJSONString), so even a skipped type's record survives
+			// the decode.
 			continue
 		}
 	}

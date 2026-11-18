@@ -1497,23 +1497,59 @@ func (r *ResponsesRequest) DecodeInputItems() ([]RespItem, *errclass.Error) {
 // response.output_item.added announcement used); function_call items stay
 // call_id-only per the documented canonical shape.
 type RespItem struct {
-	Type      string          `json:"type"`
-	ID        string          `json:"id,omitempty"`
-	Role      string          `json:"role,omitempty"`
-	Content   json.RawMessage `json:"content,omitempty"`
-	CallID    string          `json:"call_id,omitempty"`
-	Name      string          `json:"name,omitempty"`
-	Arguments string          `json:"arguments,omitempty"`
-	Input     string          `json:"input,omitempty"`
-	Namespace string          `json:"namespace,omitempty"`
-	Status    string          `json:"status,omitempty"`
-	Tools     []RespTool      `json:"tools,omitempty"`
+	Type    string          `json:"type"`
+	ID      string          `json:"id,omitempty"`
+	Role    string          `json:"role,omitempty"`
+	Content json.RawMessage `json:"content,omitempty"`
+	CallID  string          `json:"call_id,omitempty"`
+	Name    string          `json:"name,omitempty"`
+	// Arguments and Input are FlexJSONString: the Responses wire declares
+	// them as strings, but clients that pre-encode a JSON *value* here must
+	// not fail the whole item-array decode (CPA's gjson tolerance).
+	Arguments FlexJSONString `json:"arguments,omitempty"`
+	Input     FlexJSONString `json:"input,omitempty"`
+	Namespace string         `json:"namespace,omitempty"`
+	Status    string         `json:"status,omitempty"`
+	Tools     []RespTool     `json:"tools,omitempty"`
 	// Output is a JSON string or an array of text parts. Kept raw so either
 	// shape decodes; FunctionCallOutputContent flattens it for upstream.
 	Output  json.RawMessage `json:"output,omitempty"`
 	Summary []struct {
 		Text string `json:"text"`
 	} `json:"summary,omitempty"`
+}
+
+// FlexJSONString decodes a JSON string as that string, and any other JSON
+// value as its canonical compact JSON text — byte-for-byte what
+// encoding/json parsed. It is the CPA gjson-parity decoder for Responses
+// item fields the wire declares as strings (`tool_calls`-style
+// function-call arguments, custom tool input): stacking clients that
+// pre-encode a JSON *object* there keep moving instead of failing the
+// whole item-array decode, and the raw value survives to the target wire
+// where the upstream owns the verdict. JSON null leaves the zero value so
+// omitempty semantics hold. Marshaling is plain string encoding, so item
+// re-serialization keeps emitting a string field.
+type FlexJSONString string
+
+func (f *FlexJSONString) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if string(trimmed) == "null" {
+		return nil
+	}
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return err
+		}
+		*f = FlexJSONString(s)
+		return nil
+	}
+	var buf bytes.Buffer
+	if err := json.Compact(&buf, trimmed); err != nil {
+		return err
+	}
+	*f = FlexJSONString(buf.String())
+	return nil
 }
 
 // ResponsesToolContext is immutable request-local provenance used to reverse
@@ -2318,7 +2354,7 @@ func (a *OutputAssembler) AppendFunctionCall(callID, name, args string) {
 // call_id, which may be empty or repeated in upstream output.
 func (a *OutputAssembler) AppendFunctionCallWithNamespace(callID, name, namespace, args string) {
 	a.items = append(a.items, RespItem{
-		Type: "function_call", CallID: callID, Name: name, Namespace: namespace, Arguments: args,
+		Type: "function_call", CallID: callID, Name: name, Namespace: namespace, Arguments: FlexJSONString(args),
 	})
 }
 
@@ -2330,7 +2366,7 @@ func (a *OutputAssembler) AppendCustomToolCall(callID, name, input string) {
 // AppendCustomToolCallWithNamespace is the custom-tool sibling of
 // AppendFunctionCallWithNamespace.
 func (a *OutputAssembler) AppendCustomToolCallWithNamespace(callID, name, namespace, input string) {
-	a.items = append(a.items, RespItem{Type: "custom_tool_call", CallID: callID, Name: name, Namespace: namespace, Input: input, Status: "completed"})
+	a.items = append(a.items, RespItem{Type: "custom_tool_call", CallID: callID, Name: name, Namespace: namespace, Input: FlexJSONString(input), Status: "completed"})
 }
 
 // AppendReasoning adds one reasoning item in arrival order. Upstream

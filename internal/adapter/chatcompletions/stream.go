@@ -888,7 +888,7 @@ func (sc *StreamConverter) closeResponseTools() ([][]byte, *errclass.Error) {
 				return nil, eErr
 			}
 			events = append(events, sc.responsesEm().CustomInputDone(t.id, t.blockIndex, input))
-			item := shared.RespItem{Type: "custom_tool_call", CallID: t.id, Name: outputName, Namespace: t.identity.Namespace, Input: input, Status: "completed"}
+			item := shared.RespItem{Type: "custom_tool_call", CallID: t.id, Name: outputName, Namespace: t.identity.Namespace, Input: shared.FlexJSONString(input), Status: "completed"}
 			events = append(events, sc.responsesEm().ItemDone(t.blockIndex, item))
 			sc.responseItems[t.blockIndex] = item
 		} else {
@@ -897,8 +897,8 @@ func (sc *StreamConverter) closeResponseTools() ([][]byte, *errclass.Error) {
 			if json.Unmarshal([]byte(arguments), &decoded) != nil {
 				continue
 			}
-			item := shared.RespItem{Type: "function_call", CallID: t.id, Name: outputName, Namespace: t.identity.Namespace, Arguments: arguments, Status: "completed"}
-			events = append(events, sc.responsesEm().ArgsDone(t.id, t.blockIndex, item.Arguments, item)...)
+			item := shared.RespItem{Type: "function_call", CallID: t.id, Name: outputName, Namespace: t.identity.Namespace, Arguments: shared.FlexJSONString(arguments), Status: "completed"}
+			events = append(events, sc.responsesEm().ArgsDone(t.id, t.blockIndex, string(item.Arguments), item)...)
 			sc.responseItems[t.blockIndex] = item
 		}
 		t.responseDone = true

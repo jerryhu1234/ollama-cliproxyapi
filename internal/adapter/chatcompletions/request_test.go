@@ -1176,3 +1176,24 @@ func TestResponsesBareObjectInput(t *testing.T) {
 		t.Fatalf("bare object input = %v", msgs)
 	}
 }
+
+// Object-shaped function-call arguments pass through to the CC wire as
+// their canonical JSON text (CPA gjson parity): the decode no longer
+// rejects a stacking client that forgot to stringify its arguments.
+func TestResponsesObjectArgumentsPassThrough(t *testing.T) {
+	m := mustBuild(t, "openai-response", `{"input":[
+		{"type":"function_call","call_id":"c1","name":"f","arguments":{"x":1,"nested":{"k":true}}},
+		{"type":"custom_tool_call","call_id":"c2","name":"exec","input":{"cmd":"ls"}},
+		{"type":"function_call_output","call_id":"c1","output":"ok"}]}`, nil)
+	msgs := m["messages"].([]any)
+	asst := msgs[0].(map[string]any)
+	calls := asst["tool_calls"].([]any)
+	first := calls[0].(map[string]any)["function"].(map[string]any)
+	if first["arguments"] != `{"x":1,"nested":{"k":true}}` {
+		t.Errorf("object arguments = %v, want canonical JSON text", first["arguments"])
+	}
+	outputTurn := msgs[1].(map[string]any)
+	if outputTurn["role"] != "tool" || outputTurn["tool_call_id"] != "c1" {
+		t.Fatalf("tool turn wrong: %v", outputTurn)
+	}
+}
