@@ -333,10 +333,11 @@ func TestStreamOpenAIMaxTokensWithToolsKeepsToolCalls(t *testing.T) {
 func TestStreamOpenAIOrphanToolDelta(t *testing.T) {
 	sc := NewStreamConverter("openai")
 	_, _, eErr := feed(t, sc, "event: content_block_delta\ndata: {\"index\":5,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n")
-	// Upstream payload fault: retryable 502, never a translation 400 (see
-	// toolargs_guard_test.go for the full classification pin).
-	if eErr == nil || eErr.Class != errclass.ClassUpstream || !eErr.Retryable {
-		t.Fatalf("want retryable upstream failure, got %+v", eErr)
+	// Converter-shape fault (fragment without a block start): a plain
+	// translation 400, matching repo A's e069659 policy — only the finish
+	// path with a real stop_reason is retryable (see toolargs_guard_test.go).
+	if eErr == nil || eErr.Class != errclass.ClassTranslation || eErr.Retryable {
+		t.Fatalf("want translation failure, got %+v", eErr)
 	}
 	// Same failure when the block at the index is not a tool_use.
 	sc = NewStreamConverter("openai")
@@ -508,9 +509,10 @@ func TestStreamResponsesTerminalStatusShape(t *testing.T) {
 func TestStreamResponsesOrphanToolDelta(t *testing.T) {
 	sc := NewStreamConverter("openai-response")
 	_, _, eErr := feed(t, sc, "event: content_block_delta\ndata: {\"index\":9,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n")
-	// Upstream payload fault: retryable 502, never a translation 400.
-	if eErr == nil || eErr.Class != errclass.ClassUpstream || !eErr.Retryable {
-		t.Fatalf("want retryable upstream failure, got %+v", eErr)
+	// Converter-shape fault (fragment without a block start): a plain
+	// translation 400, matching repo A's e069659 policy.
+	if eErr == nil || eErr.Class != errclass.ClassTranslation || eErr.Retryable {
+		t.Fatalf("want translation failure, got %+v", eErr)
 	}
 }
 

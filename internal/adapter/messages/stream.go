@@ -286,7 +286,7 @@ func (sc *StreamConverter) dispatchOpenAI(etype string, ev *sseEvent, events *[]
 			sc.emitChunk(events, map[string]any{"content": ev.Delta.Text}, "", false)
 		case "input_json_delta":
 			if bs == nil || bs.kind != "tool_use" {
-				return false, errclass.UpstreamFallback("tool arguments fragment without a tool_use block start")
+				return false, errclass.Translation("tool arguments fragment without a tool_use block start")
 			}
 			var tc map[string]any
 			if !bs.emitted {
@@ -400,7 +400,7 @@ func (sc *StreamConverter) dispatchResponses(etype string, ev *sseEvent, events 
 			*events = append(*events, sc.responsesEm().TextDelta(sc.msgID, dIdx, ev.Delta.Text))
 		case "input_json_delta":
 			if bs == nil || bs.kind != "tool_use" {
-				return false, errclass.UpstreamFallback("tool arguments fragment without a tool_use block start")
+				return false, errclass.Translation("tool arguments fragment without a tool_use block start")
 			}
 			bs.args.WriteString(ev.Delta.PartialJSON)
 			*events = append(*events, sc.responsesEm().ArgsDelta(bs.id, bs.outIdx, ev.Delta.PartialJSON))
@@ -479,7 +479,7 @@ func (sc *StreamConverter) FinalizeStream() ([][]byte, *errclass.Error) {
 		return nil, nil
 	}
 	if !sc.streamState.Snapshot.FinishSeen {
-		return nil, errclass.UpstreamFallback("Messages stream ended before a terminal stop reason")
+		return nil, errclass.Translation("Messages stream ended before a terminal stop reason")
 	}
 	if _, e := sc.validateTools(); e != nil {
 		return nil, e
