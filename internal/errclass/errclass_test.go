@@ -251,6 +251,31 @@ func TestToEnvelopeError(t *testing.T) {
 	}
 }
 
+// TestToEnvelopeErrorUpstreamCode pins the code promotion: a safe provider
+// code extracted from the upstream JSON error body (or stamped by the
+// context-overflow / billing-remap kernels) replaces the class as the
+// envelope Code; with no code, the class code rides alone. The v8 routing
+// fields must survive the promotion untouched.
+func TestToEnvelopeErrorUpstreamCode(t *testing.T) {
+	got := ToEnvelopeError(&Error{
+		Class:        ClassQuota,
+		UpstreamCode: "insufficient_credits",
+		Message:      "You have insufficient credits",
+		StatusCode:   http.StatusPaymentRequired,
+		Retryable:    true,
+	})
+	if got.Code != "insufficient_credits" {
+		t.Errorf("Code = %q, want the upstream code", got.Code)
+	}
+	if got.HTTPStatus != http.StatusPaymentRequired || !got.Retryable {
+		t.Errorf("routing fields lost: %+v", got)
+	}
+	empty := ToEnvelopeError(&Error{Class: ClassAuth, Message: "denied", StatusCode: 401})
+	if empty.Code != string(ClassAuth) {
+		t.Errorf("Code = %q, want the class code when no upstream code is set", empty.Code)
+	}
+}
+
 // TestToEnvelopeErrorPropagatesRetryAndScope pins the v8 routing fields: the
 // conductor times cooldowns from RetryAfterSeconds and reads CredentialScoped
 // to widen a 429 from the model to the whole credential.
@@ -310,6 +335,32 @@ func TestRedactAPIKeyEchoes(t *testing.T) {
 		{"x-api-key: abc123 next", "x-api-key: abc123 next"},
 		// Bearer behavior unchanged alongside the new pattern.
 		{"Bearer tok1 then x-api-key: sk-99887766aabb end", "Bearer [redacted] then x-api-key: [redacted] end"},
+	}
+	for _, tc := range tests {
+		got := Redact(tc.in)
+		if got != tc.want {
+			t.Errorf("Redact(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+		if again := Redact(got); again != got {
+			t.Errorf("Redact not idempotent on %q: %q", got, again)
+		}
+	}
+}
+
+func TestRedactBareAPIKeyEchoes(t *testing.T) {
+	tests := []struct{ in, want string }{
+		{"upstream said api-key: sk-ant-api03-9f2Kx7QwLp end", "upstream said api-key: [redacted] end"},
+		{"auth failed api-key=AWS4wJalrz12345678 retry", "auth failed api-key=[redacted] retry"},
+		{`{"error":{"message":"invalid api_key sk-live-ab12cd34ef"}}`, `{"error":{"message":"invalid api_key [redacted]"}}`},
+		{"echo API-Key zy98xw76vu54 done", "echo API-Key [redacted] done"},
+		// x-api-key behavior is unchanged and not mangled into x-[redacted].
+		{"upstream said x-api-key: sk-ant-api03-9f2Kx7QwLp end", "upstream said x-api-key: [redacted] end"},
+		// Prose after the bare name must not be mangled; too-short values stay.
+		{"missing api-key authentication header", "missing api-key authentication header"},
+		{"api-key: request rejected by policy", "api-key: request rejected by policy"},
+		{"api-key: abc123 next", "api-key: abc123 next"},
+		// Related words with no key value must pass through untouched.
+		{"api keys are rotated weekly", "api keys are rotated weekly"},
 	}
 	for _, tc := range tests {
 		got := Redact(tc.in)

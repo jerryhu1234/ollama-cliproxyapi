@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -1152,34 +1153,245 @@ func RedactedSnippet(s string) string {
 const snippetBound = 4096
 
 // UpstreamStatusError classifies an upstream >=400 response body into one
-// kernel used by every adapter and the executor: the body is truncated to
-// its head before redacted-snippet extraction, then classified per §7 via
-// errclass.FromStatus. One kernel keeps bounding and redaction from
-// diverging across call sites.
+// kernel used by every adapter and the executor. One kernel keeps bounding
+// and redaction from diverging across call sites. The pipeline is ordered
+// deliberately:
 //
-// Cloudflare challenges: ollama.com is fronted by Cloudflare, whose 403
-// interstitial puts its markers ("Just a moment...", "challenge-platform")
-// deep in the HTML — past the 80-character snippet. This kernel is the last
-// boundary still holding the upstream text, so it scans the bounded full head
-// for the markers and, when they are present, asks the classifier for the
-// challenge treatment (ClassUpstream + retryable + "cloudflare challenge: "
-// prefix). The snippet itself is never widened (FR-011): the host only needs
-// the phrase, which it routes into a short backoff. A plain 403 keeps the
-// auth-failure classification.
+//  1. head-truncate the body to snippetBound;
+//  2. scan the FULL head for Cloudflare-challenge vocabulary — the markers
+//     ("Just a moment...", "challenge-platform") sit past the 80-character
+//     snippet, so only this boundary still holds enough body to see them;
+//  3. reduce a JSON error body ({"error":{"message":...,"code":...}}) to
+//     its message and safe provider code; when there is no JSON message,
+//     a Cloudflare HTML error page yields its <title> as the message —
+//     challenge pages are exempt, keeping the raw-body path, because their
+//     classification depends on the markup vocabulary a clean title would
+//     strip;
+//  4. classify per §7 via errclass.FromStatus plus the kernel overlays in
+//     ClassifyUpstreamError (challenge reclassification, context-overflow
+//     stamp, billing remap).
+//
+// The snippet the classifier forwards stays 80 characters (FR-011): only
+// classification inspects the full head.
 func UpstreamStatusError(status int, body []byte) *errclass.Error {
 	if len(body) > snippetBound {
 		body = body[:snippetBound]
 	}
 	full := string(body)
-	msg := RedactedSnippet(full)
-	// The markers sit past the snippet, so the classifier would only see
-	// plain HTML. Hand it the host phrase instead — the snippet itself is not
-	// widened (FR-011); errclass.FromStatus owns the reclassification.
-	if status == http.StatusForbidden && errclass.IsCloudflareChallengeText(full) &&
-		!strings.Contains(strings.ToLower(msg), "cloudflare challenge") {
-		msg = "cloudflare challenge: " + msg
+	challenge := status == http.StatusForbidden && errclass.IsCloudflareChallengeText(full)
+	code, message := upstreamErrorDetails(body)
+	if message == "" {
+		// Non-JSON failure bodies (observed: Cloudflare HTML error pages,
+		// e.g. 503 error 1102 "Worker exceeded resource limits") would
+		// otherwise forward the truncated page markup as the message; the
+		// page title is the human-readable summary the page itself offers.
+		// Challenge pages are exempt — their classification depends on
+		// markup vocabulary (challenge platform markers) that a clean title
+		// would strip, so those keep the raw-body path.
+		if !challenge {
+			if title, ok := htmlErrorPageTitle(full); ok {
+				message = title
+			}
+		}
+		if message == "" {
+			message = full
+		}
 	}
-	return errclass.FromStatus(status, msg)
+	return ClassifyUpstreamError(status, code, message)
+}
+
+// upstreamErrorDetails extracts the provider message and code from a JSON
+// error body. Both the flat shapes ({"message":...,"code":...}) and the
+// OpenAI/Anthropic envelope ({"error":{"message":...,"code":...,"type":...}})
+// are recognized; the code preference is error.code > root.code >
+// error.type > root.type, and the root "type":"error" marker that
+// Anthropic-style bodies carry alongside the envelope is dropped as
+// unusable. Empty message is the caller's signal to fall back to the
+// title/raw paths.
+func upstreamErrorDetails(body []byte) (code, message string) {
+	var root map[string]json.RawMessage
+	if json.Unmarshal(body, &root) != nil || root == nil {
+		return "", ""
+	}
+	stringField := func(fields map[string]json.RawMessage, key string) string {
+		var value string
+		if raw, ok := fields[key]; ok {
+			_ = json.Unmarshal(raw, &value)
+		}
+		return strings.TrimSpace(value)
+	}
+	nested := map[string]json.RawMessage(nil)
+	if raw := root["error"]; len(raw) > 0 {
+		_ = json.Unmarshal(raw, &nested)
+	}
+	message = stringField(nested, "message")
+	if message == "" {
+		message = stringField(root, "message")
+	}
+	code = stringField(nested, "code")
+	if code == "" {
+		code = stringField(root, "code")
+	}
+	if code == "" {
+		code = stringField(nested, "type")
+	}
+	if code == "" {
+		code = stringField(root, "type")
+		if code == "error" {
+			code = ""
+		}
+	}
+	if !safeUpstreamErrorCode(code) {
+		code = ""
+	}
+	return code, message
+}
+
+// safeUpstreamErrorCode gates which provider codes may ride into an
+// envelope: short snake/dot-case token-constants only, never free text or
+// the raw body.
+func safeUpstreamErrorCode(code string) bool {
+	if len(code) == 0 || len(code) > 80 {
+		return false
+	}
+	for _, r := range code {
+		if !((r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') ||
+			(r >= '0' && r <= '9') || r == '_' || r == '-' || r == '.') {
+			return false
+		}
+	}
+	return true
+}
+
+// htmlErrorPageTitle extracts the <title> from an HTML error page when the
+// body carries one; ok is false for anything that does not look like
+// markup, so JSON bodies and plain text keep the raw fallback.
+func htmlErrorPageTitle(body string) (string, bool) {
+	trimmed := bytes.TrimSpace([]byte(body))
+	if len(trimmed) == 0 || trimmed[0] != '<' {
+		return "", false
+	}
+	m := htmlTitleRe.FindSubmatch(trimmed)
+	if m == nil {
+		return "", false
+	}
+	title := strings.TrimSpace(string(m[1]))
+	if title == "" {
+		return "", false
+	}
+	return title, true
+}
+
+// htmlTitleRe matches the <title> element of an HTML error page.
+var htmlTitleRe = regexp.MustCompile(`(?is)<title[^>]*>(.*?)</title>`)
+
+// isContextOverflowText reports whether an upstream error message carries
+// context/token-limit wording. The vocabulary mirrors the host's Codex
+// terminal classifier ("context length", "context window", "too many
+// tokens", "maximum context") plus the observed gateway shapes beyond it:
+// Anthropic's "prompt is too long" and ollama's older runner wording
+// "input length exceeds context length" (already covered by "context
+// length") and its newer shape "input length (N tokens) exceeds maximum
+// allowed length (M tokens)". The classifier only stamps the standard
+// "context_length_exceeded" code when this matches; message text is never
+// rewritten.
+func isContextOverflowText(message string) bool {
+	lower := strings.ToLower(message)
+	return strings.Contains(lower, "exceeded model token limit") ||
+		strings.Contains(lower, "context length") ||
+		strings.Contains(lower, "context_length") ||
+		strings.Contains(lower, "context window") ||
+		strings.Contains(lower, "too many tokens") ||
+		strings.Contains(lower, "maximum context") ||
+		strings.Contains(lower, "prompt is too long") ||
+		strings.Contains(lower, "exceeds maximum allowed length")
+}
+
+// ClassifyUpstreamError classifies an upstream protocol error while retaining
+// a safe provider code for the executor envelope. The challenge scan and
+// JSON/title extraction have already run in UpstreamStatusError; message
+// here is the full extracted message — the only text that still holds the
+// overflow, billing, and challenge wording past the 80-character snippet.
+func ClassifyUpstreamError(status int, code, message string) *errclass.Error {
+	if !safeUpstreamErrorCode(code) {
+		code = ""
+	}
+	e := errclass.FromStatus(status, RedactedSnippet(message))
+	e.UpstreamCode = code
+	// Cloudflare-challenge self-classification: the host routes HTTP 403
+	// challenges into its short-backoff cooldown branch, but only when the
+	// message carries its vocabulary — and a challenge page puts its markers
+	// deep in the HTML, past any snippet window. errclass.FromStatus already
+	// catches the vocabulary that survives the snippet; this branch inspects
+	// the FULL message, then prefixes the host phrase onto the snippet
+	// without widening it (FR-011). Plain 403s keep the default
+	// auth-failure treatment.
+	if status == http.StatusForbidden && errclass.IsCloudflareChallengeText(message) &&
+		!strings.Contains(strings.ToLower(e.Message), "cloudflare challenge") {
+		e.Class = errclass.ClassUpstream
+		e.Retryable = true
+		e.Message = "cloudflare challenge: " + e.Message
+	}
+	// Context-overflow recognition (host parity: the Codex executor's
+	// terminal classifier maps the same vocabulary to its semantic
+	// "context_too_large" code): the upstream's overflow wording varies by
+	// provider and the observed shapes carry no code at all, so the plugin
+	// stamps the standard OpenAI "context_length_exceeded" code onto the
+	// envelope — clients key on it to trigger compaction instead of
+	// surfacing a dead-end 400. The message text is preserved verbatim and
+	// the failure stays non-retryable: retrying or rotating credentials
+	// cannot shrink a conversation.
+	if isContextOverflowText(message) {
+		e.UpstreamCode = "context_length_exceeded"
+	}
+	// Billing exhaustion (FR-billing): any 400 whose message carries the
+	// "insufficient credits" billing wording is re-exposed as 402 — the
+	// status both host generations cooldown (30 min) and rotate across. The
+	// signature intentionally ignores the provider code key: the upstream
+	// has been observed with code "BAD_REQUEST", with no code at all, and
+	// generic invalid_request_error bodies for the same depleted-account
+	// condition, and the host drops provider codes for cooldown decisions.
+	// The 30-minute heartbeat doubles as top-up detection: purchasing
+	// credits revives the account within one cooldown window.
+	if status == http.StatusBadRequest &&
+		strings.Contains(strings.ToLower(message), "insufficient credits") {
+		e.Class = errclass.ClassQuota
+		e.StatusCode = http.StatusPaymentRequired
+		e.UpstreamCode = "insufficient_credits"
+		e.Retryable = true
+		return e
+	}
+	switch code {
+	case "unsupported_model":
+		e.Class = errclass.ClassInvalidModel
+		// The host keeps only the message text and routes model-support
+		// failures through its vocabulary matcher ("unsupported model", …);
+		// feed the pattern verbatim so the failure lands in the per-model
+		// state path instead of being treated as a credential-request fault.
+		if !strings.Contains(strings.ToLower(e.Message), "unsupported model") {
+			e.Message = "unsupported model: " + e.Message
+		}
+	case "upgrade_required":
+		e.Class = errclass.ClassBilling
+		e.Retryable = false
+	case "cmd_zdr_no_providers":
+		e.Class = errclass.ClassUnsupported
+		e.Retryable = false
+	case "invalid_request_error":
+		e.Class = errclass.ClassUnsupported
+		e.Retryable = false
+	case "authentication_error":
+		e.Class = errclass.ClassAuth
+	case "rate_limit_error":
+		e.Class = errclass.ClassRateLimit
+		e.Retryable = true
+	case "server_error", "api_error", "overloaded_error":
+		if status >= 500 {
+			e.Class = errclass.ClassUpstream
+			e.Retryable = true
+		}
+	}
+	return e
 }
 
 // RetryAfterSeconds parses the delta-seconds form of an upstream Retry-After
@@ -1206,22 +1418,46 @@ func RetryAfterSeconds(headers http.Header) int {
 // cooldown from RetryAfterSeconds and mirrors it into the client response
 // header, so a 429 refusal must not be re-treated as an untimed burn.
 //
+// Retry-hint precedence (ported from the upstream error kernel):
+//  1. an upstream Retry-After header (delta-seconds form) always wins;
+//  2. failing that, a body message that carries an absolute reset instant
+//     ("Your limit resets at <ISO>" — plan-window quota messages) yields the
+//     seconds until it: floored to positive ints, hour-capped like the
+//     header form so a buggy upstream cannot pin a credential, and an
+//     already-passed instant yields no hint;
+//  3. only when neither hint exists does the plugin's fixed 30-minute
+//     credential_quota probe apply (quota-graded 429s).
+//
 // Quota-exhaustion policy: a quota-graded 429 (ClassQuota — "quota" or
-// "usage limit" wording) with NO upstream Retry-After would otherwise drop
-// into the host's 1s→2s→4s→…→30min exponential ladder and hammer the account
-// pool. ollama.com returns exactly that bare shape for a monthly usage cap
-// (real sample: "you (user) have reached your monthly usage limit, add ...",
-// no Retry-After header, only a trace id). Recovery from account exhaustion
-// is on a payment/month-rollover timescale, so the plugin schedules the
+// "usage limit" wording) with NO hint at all would otherwise drop into the
+// host's 1s→2s→4s→…→30min exponential ladder and hammer the account pool.
+// ollama.com returns exactly that bare shape for a monthly usage cap (real
+// sample: "you (user) have reached your monthly usage limit, add ...", no
+// Retry-After header, only a trace id). Recovery from account exhaustion is
+// on a payment/month-rollover timescale, so the plugin schedules the
 // credential_quota probe at 30 minutes — the same cadence the host itself
-// uses for HTTP 402 — capped like every other hint. An upstream-provided
-// header always wins; plain rate-limit 429s keep the ladder.
+// uses for HTTP 402 — capped like every other hint.
 func UpstreamStatusErrorWithHeaders(status int, body []byte, headers http.Header) *errclass.Error {
 	e := UpstreamStatusError(status, body)
 	if e == nil {
 		return nil
 	}
-	e.RetryAfterSeconds = RetryAfterSeconds(headers)
+	secs := RetryAfterSeconds(headers)
+	if secs == 0 {
+		// The raw head, not e.Message: FR-011 pins the snippet at 80
+		// characters, which cuts the observed plan-window instant shape
+		// ("... Your limit resets at 2026-11-29T07:36:53.975Z ...") mid-timestamp.
+		// Timestamp characters carry no secrets, so scanning the untouched
+		// head here cannot leak one.
+		if len(body) > snippetBound {
+			body = body[:snippetBound]
+		}
+		secs = retryAfterFromMessage(string(body))
+	}
+	if secs > 3600 {
+		secs = 3600
+	}
+	e.RetryAfterSeconds = secs
 	if e.RetryAfterSeconds == 0 && e.StatusCode == http.StatusTooManyRequests && e.Class == errclass.ClassQuota {
 		e.RetryAfterSeconds = quotaExhaustionProbeSeconds
 	}
@@ -1229,11 +1465,36 @@ func UpstreamStatusErrorWithHeaders(status int, body []byte, headers http.Header
 }
 
 // quotaExhaustionProbeSeconds is the cooldown the plugin schedules for an
-// account-level exhaustion 429 that carries no upstream Retry-After: 30
-// minutes, the host's own 402 cadence. Recovery is not request-driven — a
-// probe sooner cannot succeed, and probing later than this only delays
-// detecting a payment that revives the account.
+// account-level exhaustion 429 that carries no Retry-After header and no
+// body reset instant: 30 minutes, the host's own 402 cadence. Recovery is
+// not request-driven — a probe sooner cannot succeed, and probing later than
+// this only delays detecting a payment that revives the account.
 const quotaExhaustionProbeSeconds = 1800
+
+// retryAfterFromMessage extracts "resets at <ISO timestamp>"-style absolute
+// instants from a classified upstream message and converts them into
+// seconds-from-now; 0 when the message carries none or the instant already
+// passed (so the caller can fall back to its own probe cadence).
+func retryAfterFromMessage(message string) int {
+	m := resetInstantRe.FindStringSubmatch(message)
+	if m == nil {
+		return 0
+	}
+	reset, err := time.Parse(time.RFC3339Nano, m[1])
+	if err != nil {
+		return 0
+	}
+	secs := int(time.Until(reset).Seconds())
+	if secs <= 0 {
+		return 0
+	}
+	return secs
+}
+
+// resetInstantRe matches the absolute reset instant in plan-window quota
+// messages: "Your limit resets at 2026-11-29T07:36:53.975Z" (the observed
+// shape) with tolerant whitespace and offset spellings.
+var resetInstantRe = regexp.MustCompile(`(?i)resets?\s+(?:at\s+)?(\d{4}-\d{2}-\d{2}[Tt ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[Zz]|[+-]\d{2}:?\d{2}))`)
 
 // ResponsesUsage is the token-usage block of synthesized Responses
 // results and terminal response.completed payloads.
