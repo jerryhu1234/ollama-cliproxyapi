@@ -3,6 +3,7 @@ package chatcompletions
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"strconv"
 	"strings"
 
@@ -257,6 +258,14 @@ func (sc *StreamConverter) passthroughLine(line string) ([][]byte, *errclass.Err
 			if c.FinishReason != "" && !sc.streamState.Snapshot.FinishSeen {
 				sc.streamState.Finish()
 			}
+			if c.FinishReason != "" {
+				// The passthrough path never emits conversion events, so
+				// heldFinish has no flush cycle here — it only records the
+				// upstream finish reason for the terminal tool-args guard
+				// message (the conversion path sets its own at the finish
+				// site before its guard reads it).
+				sc.heldFinish = c.FinishReason
+			}
 			for _, tc := range c.Delta.ToolCalls {
 				t := sc.tools[tc.Index]
 				if t == nil {
@@ -329,6 +338,7 @@ func (sc *StreamConverter) usageChanged(usage *ccUsage) bool {
 }
 
 func (sc *StreamConverter) validateAccumulatedTools() *errclass.Error {
+	failed := false
 	for _, idx := range sc.toolOrder {
 		t := sc.tools[idx]
 		if t == nil {
@@ -337,8 +347,19 @@ func (sc *StreamConverter) validateAccumulatedTools() *errclass.Error {
 		raw := shared.DefaultArgs(t.args.String())
 		var value any
 		if json.Unmarshal([]byte(raw), &value) != nil {
-			return errclass.Translation("tool call arguments were incomplete at stream completion")
+			failed = true
 		}
+	}
+	if failed {
+		// The upstream finished the stream with unparseable function-call
+		// arguments — model degeneration or a length cut mid-arguments.
+		// Upstream fault, never a translation failure: the host's
+		// apply_patch stream failures return 502 retryable
+		// (helps.ApplyPatchUpstreamErrorMessage precedent), and a
+		// request-fault 400 would wrongly blame the client and skip the
+		// host's recoverable-failure branch.
+		return errclass.UpstreamFallback(fmt.Sprintf(
+			"tool call arguments were incomplete at stream completion (upstream finish_reason %q)", sc.heldFinish))
 	}
 	return nil
 }
@@ -817,7 +838,10 @@ func (sc *StreamConverter) responsesLine(line string) ([][]byte, *errclass.Error
 			if !t.custom {
 				var decoded any
 				if json.Unmarshal([]byte(shared.DefaultArgs(t.args.String())), &decoded) != nil {
-					return nil, errclass.Translation("tool call arguments were incomplete at stream completion")
+					// Upstream fault (host apply_patch precedent: 502
+					// retryable) — see the cc_done guard above.
+					return nil, errclass.UpstreamFallback(fmt.Sprintf(
+						"tool call arguments were incomplete at stream completion (upstream finish_reason %q)", choice.FinishReason))
 				}
 			}
 		}

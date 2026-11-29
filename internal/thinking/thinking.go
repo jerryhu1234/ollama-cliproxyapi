@@ -197,6 +197,13 @@ func BudgetFromEffort(effort string, ts *pluginapi.ThinkingSupport) (int64, bool
 // unchanged (Ollama publishes no thinking metadata at all).
 func ValidateEffort(effort string, ts *pluginapi.ThinkingSupport) *errclass.Error {
 	e := strings.ToLower(strings.TrimSpace(effort))
+	// "off" is the CommandCode spelling of the canonical "none" state;
+	// declared metadata may use either, so the alias folds into "none"
+	// before admission (the Ollama wire itself only spells the state
+	// "none", which UpstreamChatEffort translates on CC emission points).
+	if e == "off" {
+		e = "none"
+	}
 	if e == "" {
 		return UnsupportedEffort(effort)
 	}
@@ -221,6 +228,94 @@ func ValidateEffort(effort string, ts *pluginapi.ThinkingSupport) *errclass.Erro
 	return UnsupportedEffort(effort)
 }
 
+// UpstreamChatEffort translates an effort value into the Ollama Chat
+// Completions vocabulary (FR-005). Evidence base (docs.ollama.com
+// /api/openai-compatibility, verified 2026-11): the /v1/chat/completions
+// reasoning_effort field is validated model-side — boolean-only thinking
+// models map "none" to thinking-off ("none requests false"), models with
+// metadata apply supported names exactly and resolve unsupported names to
+// the model default, and models without metadata keep the compatibility
+// aliases ("minimal"→"low", "xhigh"/"ultra"→"max"). Notably earlier builds
+// hard-rejected "minimal" with 400 (ollama#17140) while never rejecting
+// "none", so the table below emits only values every current Ollama build
+// accepts. Unlike the CommandCode boundary there is no "off" spelling: the
+// off state IS "none" on the Ollama wire. The structure and the capability
+// predicates mirror the CommandCode port:
+//
+//   - "" and "auto": unrepresentable — auto is a dynamic sentinel and has
+//     no documented Ollama wire spelling, so callers omit the field instead
+//     (auto means the model default).
+//   - "none"/"off": "none" is Ollama's off-state spelling and is accepted
+//     universally (undeclared capabilities included — GPT-OSS converts its
+//     own none→low). The only carve-out is a DECLARED capability that
+//     admits no off state (offStateRepresentable false): its declaration is
+//     authoritative that no off state exists, so the weakest enabled level
+//     "low" stands in — the same off-state-unrepresentable verdict the
+//     CommandCode port makes (the Responses-target omission policy is a
+//     different leg and intentionally NOT reused here).
+//   - "minimal": translated to "low" rather than trusted to the alias —
+//     older builds 400 it outright, and "low" is universally accepted.
+//   - Everything else passes through verbatim: the upstream remains the
+//     authority for values outside this table ("low"/"medium"/"high" are
+//     universal; "max" applies exactly on metadata models and aliases
+//     elsewhere).
+//
+// Boundary note: only the Chat-Completions upstream speaks this vocabulary;
+// the Messages-route callers that convert efforts into budget_tokens
+// (BudgetFromEffort) must not run values through it.
+func UpstreamChatEffort(effort string, ts *pluginapi.ThinkingSupport) (string, bool) {
+	switch effort {
+	case "", "auto":
+		return "", false
+	case "none", "off":
+		if declared(ts) && !offStateRepresentable(ts) {
+			return "low", true
+		}
+		return "none", true
+	case "minimal":
+		return "low", true
+	default:
+		return effort, true
+	}
+}
+
+// declared reports whether the model carries a real capability declaration
+// (mirrors thinking.Declared's semantics without a second export).
+func declared(ts *pluginapi.ThinkingSupport) bool {
+	if ts == nil {
+		return false
+	}
+	if ts.ZeroAllowed || ts.DynamicAllowed || ts.Min > 0 || ts.Max > 0 {
+		return true
+	}
+	for _, l := range ts.Levels {
+		if slices.Contains(CanonicalLevels, strings.ToLower(strings.TrimSpace(l))) {
+			return true
+		}
+	}
+	return false
+}
+
+// offStateRepresentable reports whether the declared capability admits the
+// thinking-off state: ZeroAllowed, or an explicit "none"/"off" member.
+// "off" counts because declared metadata may use either spelling — the
+// CommandCode vocabulary — while the Ollama wire spells the state "none".
+func offStateRepresentable(ts *pluginapi.ThinkingSupport) bool {
+	if ts == nil {
+		return false
+	}
+	if ts.ZeroAllowed {
+		return true
+	}
+	for _, l := range ts.Levels {
+		switch strings.ToLower(strings.TrimSpace(l)) {
+		case "none", "off":
+			return true
+		}
+	}
+	return false
+}
+
 // UnsupportedEffort is the single reject shape for a client-declared effort
 // the target cannot represent (FR-005): ClassUnsupported and a message quoting
 // the value exactly as the client wrote it. Shared by ValidateEffort and by
@@ -242,7 +337,11 @@ func SupportedLevels(ts *pluginapi.ThinkingSupport) []string {
 	var out []string
 	for _, canon := range CanonicalLevels {
 		for _, l := range ts.Levels {
-			if strings.EqualFold(strings.TrimSpace(l), canon) {
+			// "off" is the CommandCode spelling of the canonical "none"
+			// state; declared metadata may use either, so the alias folds
+			// into "none" (the Ollama wire spelling).
+			if strings.EqualFold(strings.TrimSpace(l), canon) ||
+				(canon == "none" && strings.EqualFold(strings.TrimSpace(l), "off")) {
 				out = append(out, canon)
 				break
 			}

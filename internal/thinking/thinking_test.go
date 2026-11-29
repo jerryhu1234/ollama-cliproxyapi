@@ -302,6 +302,13 @@ func TestValidateEffort(t *testing.T) {
 		{"none admitted when declared", "none", &pluginapi.ThinkingSupport{Levels: []string{"none", "low"}}, ""},
 		{"none admitted under ZeroAllowed without declaration", "none",
 			&pluginapi.ThinkingSupport{ZeroAllowed: true}, ""},
+		{"off folds into none for admission", "off",
+			&pluginapi.ThinkingSupport{Levels: []string{"off", "low"}}, ""},
+		{"off folds into none under ZeroAllowed (case/space normalized)", " OFF ",
+			&pluginapi.ThinkingSupport{ZeroAllowed: true}, ""},
+		{"off rejected when declared capability admits no off state", "off",
+			&pluginapi.ThinkingSupport{Levels: []string{"low", "high"}},
+			`reasoning_effort "off" is not supported for this model`},
 		{"auto admitted under DynamicAllowed", "auto", &pluginapi.ThinkingSupport{DynamicAllowed: true}, ""},
 		{"empty is unsupported", "", nil,
 			`reasoning_effort "" is not supported for this model`},
@@ -317,6 +324,48 @@ func TestValidateEffort(t *testing.T) {
 			}
 			if eErr == nil || eErr.Class != errclass.ClassUnsupported || eErr.Message != tc.wantMsg {
 				t.Fatalf("err = %+v, want ClassUnsupported %q", eErr, tc.wantMsg)
+			}
+		})
+	}
+}
+
+// TestUpstreamChatEffortTable pins the Ollama Chat Completions enum
+// translation (docs.ollama.com /api/openai-compatibility, verified 2026-11):
+// "none" is the universal off-state request (Ollama maps it per model kind —
+// boolean-only models → thinking-off, GPT-OSS → low, metadata models apply
+// it exactly or resolve to the default), "off" is the CommandCode spelling
+// of the same state, "minimal" translates to "low" (earlier builds 400 it,
+// ollama#17140), "auto" omits the field, and a declared capability without
+// an off state gets the weakest enabled level "low".
+func TestUpstreamChatEffortTable(t *testing.T) {
+	cases := []struct {
+		name     string
+		effort   string
+		ts       *pluginapi.ThinkingSupport
+		want     string
+		wantKeep bool
+	}{
+		{"empty omit", "", nil, "", false},
+		{"auto omit (model default)", "auto", nil, "", false},
+		{"none forwards for unknown capability", "none", nil, "none", true},
+		{"off maps to the none spelling", "off", nil, "none", true},
+		{"none under ZeroAllowed", "none",
+			&pluginapi.ThinkingSupport{ZeroAllowed: true, Levels: []string{"none", "low", "high"}}, "none", true},
+		{"none declared without off state falls back to low", "none",
+			&pluginapi.ThinkingSupport{Levels: []string{"low", "high"}}, "low", true},
+		{"off member in declared levels is representable", "off",
+			&pluginapi.ThinkingSupport{Levels: []string{"off", "low", "high"}}, "none", true},
+		{"minimal becomes low", "minimal", nil, "low", true},
+		{"high verbatim", "high", nil, "high", true},
+		{"max verbatim", "max", nil, "max", true},
+		{"xhigh verbatim (Ollama resolves it model-side)", "xhigh", nil, "xhigh", true},
+		{"unknown label verbatim (upstream is the authority)", "turbo", nil, "turbo", true},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, keep := UpstreamChatEffort(tc.effort, tc.ts)
+			if keep != tc.wantKeep || got != tc.want {
+				t.Errorf("UpstreamChatEffort(%q) = (%q, %v), want (%q, %v)", tc.effort, got, keep, tc.want, tc.wantKeep)
 			}
 		})
 	}
