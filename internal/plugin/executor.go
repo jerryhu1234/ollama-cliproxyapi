@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginabi"
@@ -411,7 +412,8 @@ func (m *Manager) executeStream(req executorRequest) ([]byte, error) {
 		// the host process — an unrecovered panic here would abort the whole
 		// CPA host, not just this request.
 		defer m.recoverStreamPump(downID)
-		m.pumpStream(downID, id, cancelOp, res, req.SourceFormat, streamStart, responsesRequestContext(req))
+		m.pumpStream(downID, id, cancelOp, res, req.SourceFormat, streamStart,
+			batchingAllowed(req.SourceFormat, executorRequestPath(req)), responsesRequestContext(req))
 	}()
 	return okEnvelope(struct{}{}), nil
 }
@@ -435,7 +437,7 @@ func (m *Manager) recoverStreamPump(downID string) {
 // downstream. cancelOperation, when non-nil, releases the host HTTP operation
 // the upstream stream runs under; the deferred call releases it however the
 // pump exits.
-func (m *Manager) pumpStream(downID, upstreamID string, cancelOperation func(), res *resolvedExecution, sourceFormat string, streamStart time.Time, originalRequest ...[]byte) {
+func (m *Manager) pumpStream(downID, upstreamID string, cancelOperation func(), res *resolvedExecution, sourceFormat string, streamStart time.Time, batch bool, originalRequest ...[]byte) {
 	var closeOnce sync.Once
 	// closeStreams terminates both streams. detail, when non-nil, is the
 	// structured pluginabi.Error for the downstream close: the host bridge
@@ -494,8 +496,68 @@ func (m *Manager) pumpStream(downID, upstreamID string, cancelOperation func(), 
 		m.logStreamFinished(res.route, sourceFormat, cause, streamStart, &headersAt, firstDataAt, lastProgressAt, total, chunks, lastSnapshot, eof, usageTrace...)
 	}
 	finishCause := ""
+	// max-response-bytes accounting: bufferedBytes tracks the payload sitting
+	// in the prefetch channel (depth 1) so the consumer cap check counts
+	// upstream bytes it has not processed yet. Without it the depth-1 buffer
+	// would let the pump read up to one extra chunk (~32 KiB) past the cap.
+	var bufferedBytes atomic.Int64
+	// Zero-output guard (port of CPA >=8.0.72 issue #7513): a cleanly
+	// terminated stream that never carried visible output fails retryably so
+	// the host can fail over instead of delivering an empty reply.
+	zeroOutputFail := res.cfg.StreamZeroOutputFail
+	sawVisibleOutput := false
+	// Prefetch: one reader goroutine keeps draining the upstream via
+	// StreamRead into a small buffer while the converter/emitter loop works.
+	// The host hand-delivers exactly one 32KiB chunk per stream_read RPC with
+	// no queueing between them, so the sequential read→feed→emit loop left
+	// the upstream socket un-drained for the whole emit phase of every chunk;
+	// a slow downstream client then back-pressured the upstream TCP stream
+	// and the remote endpoint throttled delivery. The watchdog contract still
+	// works unchanged: controller timers close the upstream stream, which
+	// releases a reader parked inside StreamRead, and its terminal result
+	// reaches the consumer loop where the cause is acted on.
+	type upstreamRead struct {
+		payload []byte
+		errMsg  string
+		closed  bool
+		err     error
+	}
+	readAhead := make(chan upstreamRead, 1)
+	consumerDone := make(chan struct{})
+	// Deferred teardown ordering (LIFO): this close runs BEFORE the
+	// closeStreams/cancelOperation defer below, so the reader goroutine is
+	// fully terminated (its pending send is released via this channel) before
+	// the cancelled operation could leave it parked inside StreamRead.
+	defer close(consumerDone)
+	go func() {
+		for {
+			payload, errMsg, closed, err := m.bridge.StreamRead(upstreamID)
+			bufferedBytes.Add(int64(len(payload)))
+			// Terminal reads are delivered exactly once; delivery relies on
+			// the consumer draining every result before exiting, which holds
+			// because terminal results always follow (or trigger) the
+			// consumer's own close/return paths below.
+			select {
+			case readAhead <- upstreamRead{payload: payload, errMsg: errMsg, closed: closed, err: err}:
+			case <-consumerDone:
+				return
+			}
+			if closed || err != nil || errMsg != "" {
+				return
+			}
+		}
+	}()
 	for {
-		payload, readErrMsg, closed, err := m.bridge.StreamRead(upstreamID)
+		result := <-readAhead
+		payload, readErrMsg, closed, err := result.payload, result.errMsg, result.closed, result.err
+		bufferedBytes.Add(-int64(len(result.payload)))
+		if len(payload) == 0 && !closed && err == nil && readErrMsg == "" {
+			// Defensive: the real host never resolves a stream_read with an
+			// empty non-terminal payload, but the reader free-runs now, so a
+			// misbehaving host would spin this loop at full speed. Back off
+			// instead of burning a core.
+			time.Sleep(5 * time.Millisecond)
+		}
 		debugTrace("executor stream read chunk_len=%d closed=%t readErrMsg=%q err=%v", len(payload), closed, readErrMsg, err)
 		upstreamClosed = closed
 		if cause := controller.Cause(); cause != "" {
@@ -511,7 +573,7 @@ func (m *Manager) pumpStream(downID, upstreamID string, cancelOperation func(), 
 						logDone("terminal_error", upstreamClosed)
 						return
 					}
-					if emitErr := m.emitAll(downID, events); emitErr != nil {
+					if emitErr := m.emitAll(downID, sourceFormat, batch, events); emitErr != nil {
 						closeStreams(errclass.Redact(emitErr.Error()), nil)
 						logDone("emit_error", upstreamClosed)
 						return
@@ -541,12 +603,15 @@ func (m *Manager) pumpStream(downID, upstreamID string, cancelOperation func(), 
 		if len(payload) > 0 {
 			chunks++
 		}
-		if total > res.cfg.MaxResponseBytes {
+		if total+bufferedBytes.Load() > res.cfg.MaxResponseBytes {
 			closeStreams(errclass.Redact("stream exceeded max-response-bytes"), nil)
 			logDone("max_bytes", upstreamClosed)
 			return
 		}
 		events, done, convErr := conv.Feed(payload)
+		if !sawVisibleOutput && shared.StreamEventsHaveVisibleOutput(sourceFormat, events) {
+			sawVisibleOutput = true
+		}
 		if snapper != nil {
 			snap := snapper.StreamSnapshot()
 			if snap.Progress > lastSnapshot.Progress {
@@ -568,7 +633,7 @@ func (m *Manager) pumpStream(downID, upstreamID string, cancelOperation func(), 
 			logDone("terminal_error", upstreamClosed)
 			return
 		}
-		if emitErr := m.emitAll(downID, events); emitErr != nil {
+		if emitErr := m.emitAll(downID, sourceFormat, batch, events); emitErr != nil {
 			closeStreams(errclass.Redact(emitErr.Error()), nil)
 			logDone("emit_error", upstreamClosed)
 			return
@@ -590,19 +655,39 @@ func (m *Manager) pumpStream(downID, upstreamID string, cancelOperation func(), 
 				logDone("truncated", true)
 				return
 			}
-			if emitErr := m.emitAll(downID, flushed); emitErr != nil {
+			if emitErr := m.emitAll(downID, sourceFormat, batch, flushed); emitErr != nil {
 				closeStreams(errclass.Redact(emitErr.Error()), nil)
 				logDone("emit_error", true)
 				return
 			}
 		} else if flusher, ok := conv.(interface{ Flush() [][]byte }); ok {
 			flushed := flusher.Flush()
-			if emitErr := m.emitAll(downID, flushed); emitErr != nil {
+			if emitErr := m.emitAll(downID, sourceFormat, batch, flushed); emitErr != nil {
 				closeStreams(errclass.Redact(emitErr.Error()), nil)
 				logDone("emit_error", true)
 				return
 			}
 		}
+	}
+	if !logged && finishCause == "" && convDone && zeroOutputFail &&
+		lastSnapshot.FinishSeen && !sawVisibleOutput {
+		// Zero-output guard: the upstream asserted its completion terminal
+		// but nothing visible was ever converted. Mirrors the CPA >=8.0.72
+		// zero-output guard (issue #7513): fail retryably (502) instead of
+		// committing an empty success, so the host conductor can rotate to
+		// another credential. Only fires before any downstream-visible
+		// output existed; partial outputs keep streaming (fail-open
+		// inspection cannot hide a legitimate output — unknown frames
+		// count as visible).
+		wire := errclass.ToEnvelopeError(&errclass.Error{
+			Class:      errclass.ClassUpstream,
+			Message:    "upstream stream finished with zero visible output",
+			StatusCode: 502,
+			Retryable:  true,
+		})
+		closeStreams(wire.Message, &wire)
+		logDone("zero_output", upstreamClosed)
+		return
 	}
 	if !logged && finishCause == "" {
 		finishCause = "terminal"
@@ -686,16 +771,84 @@ func (m *Manager) logStreamFinished(route catalog.Route, sourceFormat, cause str
 // instrumentation; token values are metadata, not response content.
 type StreamUsageTrace = chatcompletions.UsageTrace
 
-// emitAll feeds converted events downstream in order. StreamEmit is
-// deadline-bounded (emitTimeout), so a host that stops draining the
-// downstream stream surfaces here as an error; the pump loop treats that
-// as a post-first-byte stream-fatal failure and runs fail(), whose
-// Once-closer releases both streams.
-func (m *Manager) emitAll(downStreamID string, events [][]byte) error {
-	for _, evt := range events {
-		if err := m.bridge.StreamEmit(downStreamID, evt); err != nil {
-			return err
+// emitAll feeds converted events downstream. When batch is set (gated on the
+// host-consumer evidence checked by batchingAllowed), each upstream read's
+// events are packed into ONE stream_emit RPC carrying a protocol-framed
+// payload (shared.JoinStreamEvents): the host deframer (same-format
+// chat-completions) and the handler route framers split frames by blank
+// lines, so batching is byte-equivalent to per-event emission while replacing
+// N cgo round trips (plus a goroutine and timer each) with one.
+//
+// When batch is false, every event is its own cgo StreamEmit, preserving the
+// pre-optimization contract for consumers that translate one CHUNK per call
+// with no deframer (cross-format clients) — each event stays an isolated
+// unit. StreamEmit remains deadline-bounded (emitTimeout), so a host that
+// stops draining the downstream stream surfaces here as an error; the pump
+// loop treats that as a post-first-byte stream-fatal failure and runs the
+// Once-closer, which releases both streams.
+//
+// Only emitAll is reshaped by the batch flag: watchdog closes
+// (streamWatchdogDetail) and the stream close paths keep their exact
+// pre-batching payloads.
+func (m *Manager) emitAll(downStreamID, sourceFormat string, batch bool, events [][]byte) error {
+	if !batch {
+		for _, evt := range events {
+			if err := m.bridge.StreamEmit(downStreamID, evt); err != nil {
+				return err
+			}
 		}
+		return nil
 	}
-	return nil
+	payload := shared.JoinStreamEvents(sourceFormat, events)
+	if len(payload) == 0 {
+		return nil
+	}
+	return m.bridge.StreamEmit(downStreamID, payload)
+}
+
+// executorRequestPath extracts the client endpoint path the host stashes in
+// executor request metadata (v8.1.3 SDK "request_path" key — the literal
+// value of sdk/cliproxy/executor's RequestPathMetadataKey; the host sets it
+// in internal/api/server_routes.go and internal/pluginhost/
+// adapters_interceptors.go). Referenced as a literal like the CPA
+// counterpart: importing sdk/cliproxy/executor drags in SDK-internal packages
+// outside this plugin's dependency surface. Empty when the host did not
+// populate it — callers must treat that as no path evidence available.
+func executorRequestPath(req executorRequest) string {
+	if req.Metadata == nil {
+		return ""
+	}
+	path, _ := req.Metadata["request_path"].(string)
+	return strings.TrimSpace(path)
+}
+
+// batchingAllowed gates the batched stream_emit optimization on POSITIVE
+// evidence the host will split the joined payload back into events. The join
+// is byte-equivalent only when the host deframes (same-format openai route,
+// HasStreamResponseTransformer true) or passes chunks through verbatim with
+// line-based consumers (same-format claude messages / openai-response
+// responses routes). Cross-format clients — gemini (`/v1beta/…`),
+// interactions endpoints, any requested format outside the plugin's three
+// output formats — make the host translate each CHUNK via FormatTranslator's
+// Stream with NO deframer, so a multi-event join would corrupt delivery.
+// The host's executor request metadata carries the client endpoint path
+// (cliproxyexecutor.RequestPathMetadataKey, verified present in the v8.1.3
+// host: internal/api/server_routes.go merges it into executor metadata and
+// internal/pluginhost/adapters_interceptors.go stamps it before plugin
+// dispatch); without that evidence we fall back to per-event emission.
+//
+// Known coupling (hook plugins): on same-format claude and openai-response
+// routes with no native transformer, other plugins' response hooks receive
+// whatever chunk the plugin emits. Batched, that is one multi-event payload.
+// Same-format openai is unaffected (the host deframes before hooks run).
+func batchingAllowed(sourceFormat, requestPath string) bool {
+	switch {
+	case sourceFormat == "openai" && strings.HasSuffix(requestPath, "/chat/completions"):
+		return true
+	case sourceFormat == "claude" && strings.HasSuffix(requestPath, "/messages"):
+		return true
+	case sourceFormat == "openai-response" && strings.HasSuffix(requestPath, "/responses"):
+		return true
+	}
+	return false
 }
