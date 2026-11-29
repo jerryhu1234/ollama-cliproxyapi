@@ -2,10 +2,12 @@ package shared
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"ollama-cliproxyapi/internal/errclass"
 )
@@ -517,6 +519,232 @@ func TestUpstreamStatusErrorWithHeaders(t *testing.T) {
 	e = UpstreamStatusErrorWithHeaders(402, []byte(`{"error":{"message":"usage limit reached"}}`), nil)
 	if e.RetryAfterSeconds != 0 {
 		t.Fatalf("402 usage-limit hint = %d, want 0", e.RetryAfterSeconds)
+	}
+}
+
+// planWindowBody renders the observed plan-window quota 429 shape: no
+// Retry-After header, only a body message "Your limit resets at <ISO>".
+func planWindowBody(resetAt string) string {
+	return fmt.Sprintf(`{"error":{"message":"You've reached your weekly usage limit for your plan. Your limit resets at %s. Please wait for the window to reset or upgrade your plan to continue.","type":"AI_APICallError"}}`, resetAt)
+}
+
+// TestUpstreamStatusErrorBodyResetHint pins the body-derived reset-instant
+// hint (retry hint precedence: upstream Retry-After header > message-derived
+// reset instant > the fixed 30-minute quota probe): a long window saturates
+// the hour cap, a short window carries its own seconds (tolerated — the test
+// itself takes wall time), and an already-passed instant yields no
+// instant-derived hint, so the quota probe takes over.
+func TestUpstreamStatusErrorBodyResetHint(t *testing.T) {
+	tests := []struct {
+		name      string
+		resetIn   time.Duration
+		want      int
+		tolerance int
+	}{
+		{"long window saturates the hour cap", 48 * time.Hour, 3600, 0},
+		{"short window carries its own seconds", 20 * time.Minute, 1200, 90},
+		{"expired instant falls back to the quota probe", -5 * time.Minute, 1800, 0},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			resetAt := time.Now().UTC().Add(tc.resetIn).Format("2006-01-02T15:04:05.000Z07:00")
+			e := UpstreamStatusErrorWithHeaders(429, []byte(planWindowBody(resetAt)), nil)
+			if e.Class != errclass.ClassQuota || !e.Retryable || !e.CredentialScoped || e.StatusCode != 429 {
+				t.Fatalf("classification = %+v, want quota 429, retryable, credential-scoped", e)
+			}
+			got := e.RetryAfterSeconds
+			if got < tc.want-tc.tolerance || got > tc.want+tc.tolerance {
+				t.Fatalf("retry hint = %d, want %d (±%d)", got, tc.want, tc.tolerance)
+			}
+		})
+	}
+
+	// The upstream Retry-After header still beats the body instant.
+	e := UpstreamStatusErrorWithHeaders(429, []byte(planWindowBody(time.Now().UTC().Add(20*time.Minute).Format("2006-01-02T15:04:05.000Z07:00"))),
+		http.Header{"Retry-After": []string{"300"}})
+	if e.RetryAfterSeconds != 300 {
+		t.Fatalf("headered instant hint = %d, want 300", e.RetryAfterSeconds)
+	}
+	// Quota 429 without any hint keeps the 30-minute probe.
+	e = UpstreamStatusErrorWithHeaders(429, []byte(`{"error":{"message":"you (averyllin) have reached your monthly usage limit, add credits or upgrade your plan"}}`), nil)
+	if e.RetryAfterSeconds != 1800 || !e.CredentialScoped {
+		t.Fatalf("bare quota 429 = %+v, want 1800s scoped probe", e)
+	}
+}
+
+// TestUpstreamStatusErrorProviderCodeAndSpecialCases pins the JSON error-body
+// kernel: the upstream envelope is reduced to its message and a safe code
+// rides into the error as UpstreamCode (promoted to the envelope Code by
+// ToEnvelopeError), with the special classifications in place — the billing
+// remap, the model-support vocabulary, the unsupported/billing code mapping.
+func TestUpstreamStatusErrorProviderCodeAndSpecialCases(t *testing.T) {
+	tests := []struct {
+		status int
+		body   string
+		code   string
+		class  errclass.Class
+		retry  bool
+	}{
+		{403, `{"error":{"code":"upgrade_required","message":"Upgrade your plan"}}`, "upgrade_required", errclass.ClassBilling, false},
+		{422, `{"error":{"code":"cmd_zdr_no_providers","message":"No ZDR provider"}}`, "cmd_zdr_no_providers", errclass.ClassUnsupported, false},
+		{400, `{"error":{"code":"unsupported_model","message":"Unknown model"}}`, "unsupported_model", errclass.ClassInvalidModel, false},
+		{400, `{"type":"error","error":{"type":"invalid_request_error","message":"Bad request"}}`, "invalid_request_error", errclass.ClassUnsupported, false},
+		{400, `{"error":{"message":"Bad request"}}`, "", errclass.ClassUnsupported, false},
+		{400, `{"error":{"code":"BAD_REQUEST","type":"invalid_request_error","message":"Extra required field missing"}}`, "BAD_REQUEST", errclass.ClassUnsupported, false},
+		{400, `{"error":{"code":"BAD_REQUEST","type":"invalid_request_error","message":"You have insufficient credits to make this request. Please purchase more credits to continue using the service."}}`, "insufficient_credits", errclass.ClassQuota, true},
+	}
+	for _, tc := range tests {
+		e := UpstreamStatusError(tc.status, []byte(tc.body))
+		if e.UpstreamCode != tc.code || e.Class != tc.class || e.Retryable != tc.retry {
+			t.Errorf("status %d: error = %+v, want code %q class %q retry %v", tc.status, e, tc.code, tc.class, tc.retry)
+		}
+		if strings.Contains(e.Message, `"error"`) {
+			t.Errorf("status %d: JSON envelope was not reduced to its message: %q", tc.status, e.Message)
+		}
+	}
+
+	billed := UpstreamStatusError(400, []byte(`{"error":{"code":"BAD_REQUEST","type":"invalid_request_error","message":"You have insufficient credits to make this request. Please purchase more credits to continue using the service."}}`))
+	if billed.StatusCode != 402 {
+		t.Errorf("billing-exhaustion status = %d, want 402", billed.StatusCode)
+	}
+	if !strings.Contains(billed.Message, "insufficient credits") || strings.Contains(billed.Message, "BAD_REQUEST") {
+		t.Errorf("billing-exhaustion message lost the upstream wording: %q", billed.Message)
+	}
+
+	secret := UpstreamStatusError(401, []byte(`{"error":{"code":"authentication_error","message":"invalid x-api-key sk-secret-123456789"}}`))
+	if strings.Contains(secret.Message, "sk-secret-123456789") || !strings.Contains(secret.Message, "[redacted]") {
+		t.Fatalf("provider error message leaked key: %q", secret.Message)
+	}
+}
+
+// TestBillingExhaustionRemapSurvivesCodeVariants pins the billing-exhaustion
+// classification to the status+message signature alone: the upstream may
+// omit error.code or send a different generic code for the same depleted
+// account, and the host-visible contract (402 / quota / rotation) must not
+// depend on the exact code key.
+func TestBillingExhaustionRemapSurvivesCodeVariants(t *testing.T) {
+	const message = "You have insufficient credits to make this request. Please purchase more credits to continue using the service."
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"missing code", `{"error":{"type":"invalid_request_error","message":"` + message + `"}}`},
+		{"alternate code", `{"error":{"code":"credit_balance_too_low","type":"invalid_request_error","message":"` + message + `"}}`},
+	}
+	for _, tc := range tests {
+		e := UpstreamStatusError(400, []byte(tc.body))
+		if e.Class != errclass.ClassQuota || e.StatusCode != 402 ||
+			e.UpstreamCode != "insufficient_credits" || !e.Retryable {
+			t.Errorf("%s: classification = %+v, want quota/402/insufficient_credits/retryable", tc.name, e)
+		}
+	}
+}
+
+// TestContextOverflowGetsStandardCode pins context/token-overflow
+// recognition (host parity: the terminal classifier maps the same vocabulary
+// to its semantic "context_too_large" code): the upstream's overflow wording
+// varies by provider and carries no stable code, so the plugin stamps the
+// standard OpenAI "context_length_exceeded" code onto the envelope — clients
+// key on it to trigger compaction instead of surfacing a dead-end 400. The
+// message text survives verbatim and the failure stays non-retryable.
+func TestContextOverflowGetsStandardCode(t *testing.T) {
+	tests := []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"gateway wording", 400, `{"error":{"message":"Invalid request: Your request exceeded model token limit: 262144 (requested: 430035)","type":"AI_APICallError"}}`},
+		{"openai wording", 400, `{"error":{"message":"This model's maximum context length is 262144 tokens. However, you requested 430035 tokens.","type":"invalid_request_error"}}`},
+		{"anthropic wording", 400, `{"type":"error","error":{"type":"invalid_request_error","message":"prompt is too long: 430035 tokens > 262144 maximum"}}`},
+		{"payload too large", 413, `{"error":{"message":"context length exceeded"}}`},
+		{"older ollama wording", 400, `{"error":"input length exceeds context length"}`},
+		{"newer ollama wording", 400, `{"error":{"message":"input length (430035 tokens) exceeds maximum allowed length (262144 tokens)","type":"invalid_request_error"}}`},
+	}
+	for _, tc := range tests {
+		e := UpstreamStatusError(tc.status, []byte(tc.body))
+		if e.UpstreamCode != "context_length_exceeded" {
+			t.Errorf("%s: upstream code = %q, want context_length_exceeded", tc.name, e.UpstreamCode)
+		}
+		if e.Retryable {
+			t.Errorf("%s: overflow marked retryable", tc.name)
+		}
+		if e.Message == "" {
+			t.Errorf("%s: message lost", tc.name)
+		}
+	}
+}
+
+// TestContextOverflowNeedsOverflowVocabulary keeps the stamp off unrelated
+// 400s: only genuine overflow wording earns the standard code.
+func TestContextOverflowNeedsOverflowVocabulary(t *testing.T) {
+	e := UpstreamStatusError(400, []byte(`{"error":{"message":"Invalid request: tool message needs a resolvable tool name"}}`))
+	if e.UpstreamCode == "context_length_exceeded" {
+		t.Fatalf("non-overflow 400 stamped with overflow code: %+v", e)
+	}
+}
+
+// TestCloudflareWorkerErrorPageGetsCleanMessage pins the Cloudflare HTML
+// error-page recognition (observed shape: HTTP 503, error 1102 "Worker
+// exceeded resource limits"): the body is an HTML document with no JSON
+// error.message, so the raw kernel would otherwise forward the truncated
+// page markup as the message. The page title is extracted instead and the
+// failure keeps its 5xx semantics (upstream class, retryable).
+func TestCloudflareWorkerErrorPageGetsCleanMessage(t *testing.T) {
+	body := `<!DOCTYPE html><!--[if lt IE 7]> <html class="no-js ie6 oldie" lang="en-US"> <![endif]--><head><title>Worker exceeded resource limits | api.commandcode.ai | Cloudflare</title></head><body><h1><span class="cf-error-type">Error</span> <span class="cf-error-code">1102</span></h1><h2 class="cf-subheadline">Worker exceeded resource limits</h2></body></html>`
+	e := UpstreamStatusError(503, []byte(body))
+	if e.Class != errclass.ClassUpstream || !e.Retryable {
+		t.Fatalf("cloudflare worker error must keep 5xx semantics: %+v", e)
+	}
+	if strings.Contains(e.Message, "<html") || strings.Contains(e.Message, "<h1") {
+		t.Fatalf("HTML markup leaked into the message: %q", e.Message)
+	}
+	if !strings.Contains(strings.ToLower(e.Message), "worker exceeded resource limits") {
+		t.Fatalf("message lost the page title: %q", e.Message)
+	}
+}
+
+// TestJSONErrorBodyKeepsJSONExtraction keeps the page-title recognition from
+// shadowing ordinary JSON error bodies.
+func TestJSONErrorBodyKeepsJSONExtraction(t *testing.T) {
+	e := UpstreamStatusError(400, []byte(`{"error":{"message":"Invalid request: tool message needs a resolvable tool name","type":"BadRequest"}}`))
+	if e.Message != "Invalid request: tool message needs a resolvable tool name" {
+		t.Fatalf("JSON extraction changed: %q", e.Message)
+	}
+}
+
+// TestWeeklyPlanUsageLimitIsQuota extends the bounded quota vocabulary
+// (FR §7 heuristic: quota | insufficient credits | usage limit): plan
+// windows arrive as 429 "You've reached your weekly usage limit for your
+// plan ... resets at <ISO>" — a plan quota, not a generic rate limit — so
+// the host cooldown routing sees quota + credential-wide semantics even
+// with the JSON message extracted.
+func TestWeeklyPlanUsageLimitIsQuota(t *testing.T) {
+	e := UpstreamStatusError(429, []byte(planWindowBody("2026-11-29T07:36:53.975Z")))
+	if e.Class != errclass.ClassQuota {
+		t.Fatalf("class = %v, want quota", e.Class)
+	}
+	if !e.Retryable || e.StatusCode != 429 || !e.CredentialScoped {
+		t.Fatalf("classification = %+v, want retryable scoped 429", e)
+	}
+}
+
+// TestUnsupportedModelKeepsHostModelSupportVocabulary makes an upstream
+// "unsupported_model" rejection visible to the host's model-support matcher:
+// the host keeps only the message text (dropping provider codes) and
+// requires one of its vocabulary patterns ("unsupported model" among them)
+// to route the failure to the per-model state instead of penalizing the
+// credential.
+func TestUnsupportedModelKeepsHostModelSupportVocabulary(t *testing.T) {
+	e := UpstreamStatusError(400, []byte(`{"error":{"code":"unsupported_model","message":"Unknown model"}}`))
+	if e.Class != errclass.ClassInvalidModel {
+		t.Errorf("class = %v, want invalid model", e.Class)
+	}
+	lower := strings.ToLower(e.Message)
+	matched := strings.Contains(lower, "unsupported model") ||
+		strings.Contains(lower, "model not supported") ||
+		strings.Contains(lower, "model is not supported")
+	if !matched {
+		t.Errorf("message %q lost every host model-support vocabulary pattern", e.Message)
 	}
 }
 

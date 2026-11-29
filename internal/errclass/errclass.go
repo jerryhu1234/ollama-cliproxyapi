@@ -27,10 +27,18 @@ const (
 
 // Error describes classified request errors and retryability for CPA execution.
 type Error struct {
-	Class      Class
-	Message    string
-	StatusCode int
-	Retryable  bool
+	Class Class
+	// UpstreamCode carries a safe provider error code extracted from the
+	// upstream JSON error body ("invalid_request_error", "unsupported_model",
+	// "upgrade_required", ...). ToEnvelopeError promotes it to the envelope
+	// Code when set — clients and the host key on these standard codes — and
+	// the context-overflow and billing-remap kernels stamp their own values
+	// ("context_length_exceeded", "insufficient_credits"). Empty means the
+	// class code rides alone.
+	UpstreamCode string
+	Message      string
+	StatusCode   int
+	Retryable    bool
 	// RetryAfterSeconds is the upstream's delta-seconds retry hint. v8's
 	// conductor times the credential cooldown from it and mirrors it into
 	// the client's Retry-After header; zero means "no hint".
@@ -193,13 +201,19 @@ func UpstreamFallback(msg string) *Error {
 // constructors already redact (so non-envelope consumers — logs, executor
 // fail paths reading .Message directly) are safe, and Redact is idempotent.
 //
-// Retryable rides along only because pre-v8 hosts read it; v8's routing and
-// cooldown pipeline is driven by Code (the class, or a recognized
-// pluginabi.ErrorCode* value), HTTPStatus, RetryAfterSeconds, and
-// CredentialScoped instead.
+// UpstreamCode promotion: when the classifier extracted a safe provider code
+// (or stamped a standard one — "context_length_exceeded",
+// "insufficient_credits"), it replaces the class as the envelope Code. The
+// host's routing still recognizes the class semantics: HTTPStatus and
+// CredentialScoped carry the same signal, and the recognized pluginabi
+// ErrorCode* values remain untouched.
 func ToEnvelopeError(e *Error) pluginabi.Error {
+	code := string(e.Class)
+	if e.UpstreamCode != "" {
+		code = e.UpstreamCode
+	}
 	return pluginabi.Error{
-		Code:              string(e.Class),
+		Code:              code,
 		Message:           Redact(e.Message),
 		Retryable:         e.Retryable,
 		HTTPStatus:        e.StatusCode,
@@ -226,8 +240,32 @@ var bearerRe = regexp.MustCompile(`(?i)bearer[ \t]*[^\s,"]*`)
 // starts with '[' which is outside the value class, so it never re-matches.
 var apiKeyRe = regexp.MustCompile(`(?i)x-api-key["':= ]*[A-Za-z0-9_\-.+/=]+`)
 
+// bareAPIKeyRe covers the header-name variants apiKeyRe misses: providers
+// using "api-key:" / "api_key" (no x- prefix, hyphen or underscore) as the
+// credential header or JSON field name. Upstream error bodies have been
+// observed echoing both forms; the value must never survive into an envelope
+// or a log (FR-011). Applied AFTER apiKeyRe so an x-api-key echo is already
+// redacted — the '[' of "[redacted]" falls outside both the separator and
+// value classes, so the bare pattern can never re-match a redacted echo,
+// keeping the pair idempotent together.
+var bareAPIKeyRe = regexp.MustCompile(`(?i)api[_-]key["':= ]*[A-Za-z0-9_\-.+/=]+`)
+
+// redactAPIKey decides whether an api-key-echo match carries a real key and,
+// if so, replaces only the value run. The echo name is one of the fixed
+// shapes "x-api-key" (9 bytes) or "api-key"/"api_key"/"API-Key" (7 bytes);
+// everything before the separator run is treated as the name. The candidate
+// is only replaced when the value looks like a key (contains a digit) so
+// ordinary prose after the header name — "api-key authentication failed" —
+// passes untouched; every real key alphabet (hex, base64, base62) carries
+// digits. Idempotent: "[redacted]" starts with '[' which is outside the
+// value class, so it never re-matches.
 func redactAPIKey(match string) string {
-	value := strings.TrimLeft(match[len("x-api-key"):], "\"':= ")
+	name := len("api-key")
+	if len(match) >= len("x-api-key") &&
+		(match[0] == 'x' || match[0] == 'X') && (match[1] == '-' || match[1] == '_') {
+		name = len("x-api-key")
+	}
+	value := strings.TrimLeft(match[name:], "\"':= ")
 	hasDigit := false
 	for _, r := range value {
 		if r >= '0' && r <= '9' {
@@ -250,10 +288,12 @@ func redactAPIKey(match string) string {
 // yields the same text.
 var queryKeyRe = regexp.MustCompile(`(?i)([?&](?:api[_-]?key|key|access[_-]?token|token)=)[^\s&"']+`)
 
-// Redact strips bearer tokens, x-api-key echoes, and query-string key
-// parameters from a message so keys never reach logs or clients.
+// Redact strips bearer tokens, x-api-key echoes, api-key/api_key echoes, and
+// query-string key parameters from a message so keys never reach logs or
+// clients.
 func Redact(msg string) string {
 	msg = bearerRe.ReplaceAllString(msg, "Bearer [redacted]")
 	msg = apiKeyRe.ReplaceAllStringFunc(msg, redactAPIKey)
+	msg = bareAPIKeyRe.ReplaceAllStringFunc(msg, redactAPIKey)
 	return queryKeyRe.ReplaceAllString(msg, "${1}[redacted]")
 }
