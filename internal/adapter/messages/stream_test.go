@@ -344,8 +344,8 @@ func TestStreamOpenAIOrphanToolDelta(t *testing.T) {
 	_, _, eErr = feed(t, sc,
 		"event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
 		"event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n")
-	if eErr == nil || eErr.Class != errclass.ClassUpstream || !eErr.Retryable {
-		t.Fatalf("non-tool block: want retryable upstream failure, got %+v", eErr)
+	if eErr == nil || eErr.Class != errclass.ClassTranslation || eErr.Retryable {
+		t.Fatalf("non-tool block: want translation failure, got %+v", eErr)
 	}
 }
 
