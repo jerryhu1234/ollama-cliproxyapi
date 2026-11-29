@@ -333,16 +333,18 @@ func TestStreamOpenAIMaxTokensWithToolsKeepsToolCalls(t *testing.T) {
 func TestStreamOpenAIOrphanToolDelta(t *testing.T) {
 	sc := NewStreamConverter("openai")
 	_, _, eErr := feed(t, sc, "event: content_block_delta\ndata: {\"index\":5,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n")
-	if eErr == nil || eErr.Class != errclass.ClassTranslation {
-		t.Fatalf("want ClassTranslation, got %+v", eErr)
+	// Upstream payload fault: retryable 502, never a translation 400 (see
+	// toolargs_guard_test.go for the full classification pin).
+	if eErr == nil || eErr.Class != errclass.ClassUpstream || !eErr.Retryable {
+		t.Fatalf("want retryable upstream failure, got %+v", eErr)
 	}
 	// Same failure when the block at the index is not a tool_use.
 	sc = NewStreamConverter("openai")
 	_, _, eErr = feed(t, sc,
 		"event: content_block_start\ndata: {\"index\":0,\"content_block\":{\"type\":\"text\"}}\n\n",
 		"event: content_block_delta\ndata: {\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n")
-	if eErr == nil || eErr.Class != errclass.ClassTranslation {
-		t.Fatalf("non-tool block: want ClassTranslation, got %+v", eErr)
+	if eErr == nil || eErr.Class != errclass.ClassUpstream || !eErr.Retryable {
+		t.Fatalf("non-tool block: want retryable upstream failure, got %+v", eErr)
 	}
 }
 
@@ -506,8 +508,9 @@ func TestStreamResponsesTerminalStatusShape(t *testing.T) {
 func TestStreamResponsesOrphanToolDelta(t *testing.T) {
 	sc := NewStreamConverter("openai-response")
 	_, _, eErr := feed(t, sc, "event: content_block_delta\ndata: {\"index\":9,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{}\"}}\n\n")
-	if eErr == nil || eErr.Class != errclass.ClassTranslation {
-		t.Fatalf("want ClassTranslation, got %+v", eErr)
+	// Upstream payload fault: retryable 502, never a translation 400.
+	if eErr == nil || eErr.Class != errclass.ClassUpstream || !eErr.Retryable {
+		t.Fatalf("want retryable upstream failure, got %+v", eErr)
 	}
 }
 

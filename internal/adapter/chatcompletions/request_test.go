@@ -283,9 +283,12 @@ func TestBuildRequestClaude(t *testing.T) {
 	if fmt.Sprint(m["stop"]) != "[END]" {
 		t.Fatalf("stop wrong: %v", m["stop"])
 	}
+	// The history ends with an unanswered tool_use (t2): the repair
+	// synthesizes its result, because upstream rejects an assistant turn
+	// whose tool_calls are not all responded to.
 	msgs := m["messages"].([]any)
-	if len(msgs) != 6 {
-		t.Fatalf("want 6 messages, got %d: %v", len(msgs), msgs)
+	if len(msgs) != 7 {
+		t.Fatalf("want 7 messages, got %d: %v", len(msgs), msgs)
 	}
 	sys := msgs[0].(map[string]any)
 	if sys["role"] != "system" || sys["content"] != "sys" {
@@ -339,8 +342,10 @@ func TestBuildRequestClaudeEmptyToolSchema(t *testing.T) {
 	if fmt.Sprint(fn["parameters"]) != "map[properties:map[] type:object]" {
 		t.Fatalf("schema default missing: %v", fn)
 	}
-	if msgs := m["messages"].([]any); len(msgs) != 0 {
-		t.Fatalf("null content must not produce messages: %v", msgs)
+	if msgs := m["messages"].([]any); len(msgs) != 1 {
+		t.Fatalf("want the placeholder user turn for the contentless history: %v", msgs)
+	} else if msgs[0].(map[string]any)["content"] != emptyHistoryPlaceholder {
+		t.Fatalf("placeholder content wrong: %v", msgs[0])
 	}
 }
 
@@ -452,9 +457,9 @@ func TestBuildRequestClaudeVariants(t *testing.T) {
 	t.Run("thinking-only assistant dropped", func(t *testing.T) {
 		m := mustBuild(t, "claude",
 			`{"messages":[{"role":"assistant","content":[{"type":"thinking","thinking":"hmm"}]}]}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("thinking-only assistant not dropped: %v", msgs)
-		}
+		// The turn itself contributes no message; an otherwise-empty
+		// history gains the placeholder user turn from the minItems guard.
+		assertPlaceholderUserTurn(t, m)
 	})
 	// FR-005 omission policy parity: redacted_thinking is encrypted
 	// reasoning metadata with no Chat Completions representable payload —
@@ -475,16 +480,26 @@ func TestBuildRequestClaudeVariants(t *testing.T) {
 	t.Run("redacted_thinking-only assistant dropped", func(t *testing.T) {
 		m := mustBuild(t, "claude",
 			`{"messages":[{"role":"assistant","content":[{"type":"redacted_thinking","data":"x"}]}]}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("redacted_thinking-only assistant not dropped: %v", msgs)
-		}
+		// The turn itself has no representable payload and contributes no
+		// message; an otherwise-empty history gains the placeholder user
+		// turn from the minItems guard instead of "messages": [].
+		assertPlaceholderUserTurn(t, m)
 	})
 	t.Run("tool_result without content", func(t *testing.T) {
 		m := mustBuild(t, "claude",
 			`{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"t9"}]}]}`, nil)
-		tool := m["messages"].([]any)[0].(map[string]any)
-		if tool["role"] != "tool" || tool["tool_call_id"] != "t9" || tool["content"] != "" {
-			t.Fatalf("contentless tool_result wrong: %v", tool)
+		// An orphan tool_result (its tool_use_id answers no assistant
+		// tool_use in the history) cannot keep role:"tool": upstream
+		// resolves a tool message's name through the assistant tool_calls
+		// and rejects it ("tool message needs a resolvable tool name").
+		// The repair folds it into a user message with the empty-result
+		// marker so the output text still rides along.
+		folded := m["messages"].([]any)[0].(map[string]any)
+		if folded["role"] != "user" {
+			t.Fatalf("orphan contentless tool_result kept as tool: %v", folded)
+		}
+		if folded["content"] != "Tool result was empty." {
+			t.Fatalf("contentless fold marker wrong: %v", folded)
 		}
 	})
 	t.Run("tool_result block array content", func(t *testing.T) {
@@ -517,6 +532,7 @@ func TestBuildRequestResponses(t *testing.T) {
 			{"type":"message","role":"assistant","content":[{"type":"output_text","text":"a"}]},
 			{"type":"function_call","call_id":"c1","name":"f","arguments":"{\"x\":1}"},
 			{"type":"function_call","call_id":"c2","name":"g","arguments":""},
+			{"type":"function_call_output","call_id":"c2","output":"done"},
 			{"type":"function_call_output","call_id":"c1","output":"ok"},
 			{"type":"reasoning","summary":[]}
 		],
@@ -528,8 +544,8 @@ func TestBuildRequestResponses(t *testing.T) {
 		t.Fatalf("envelope fields wrong: %v", m)
 	}
 	msgs := m["messages"].([]any)
-	if len(msgs) != 6 {
-		t.Fatalf("want 6 messages, got %d: %v", len(msgs), msgs)
+	if len(msgs) != 7 {
+		t.Fatalf("want 7 messages, got %d: %v", len(msgs), msgs)
 	}
 	if m0 := msgs[0].(map[string]any); m0["role"] != "system" || m0["content"] != "be nice" {
 		t.Fatalf("instructions message wrong: %v", m0)
@@ -556,7 +572,7 @@ func TestBuildRequestResponses(t *testing.T) {
 	if calls[1].(map[string]any)["function"].(map[string]any)["arguments"] != "{}" {
 		t.Fatalf("empty arguments not defaulted: %v", calls[1])
 	}
-	outMsg := msgs[5].(map[string]any)
+	outMsg := msgs[6].(map[string]any)
 	if outMsg["role"] != "tool" || outMsg["tool_call_id"] != "c1" || outMsg["content"] != "ok" {
 		t.Fatalf("function_call_output wrong: %v", outMsg)
 	}
@@ -570,15 +586,14 @@ func TestBuildRequestResponses(t *testing.T) {
 func TestBuildRequestResponsesVariants(t *testing.T) {
 	t.Run("empty string input yields no messages", func(t *testing.T) {
 		m := mustBuild(t, "openai-response", `{"input":""}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("unexpected messages: %v", msgs)
-		}
+		// Empty input translates to no messages; the minItems guard
+		// substitutes the placeholder user turn so upstream never sees
+		// "messages": [] (it 400s that shape).
+		assertPlaceholderUserTurn(t, m)
 	})
 	t.Run("no input and no instructions", func(t *testing.T) {
 		m := mustBuild(t, "openai-response", `{}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("unexpected messages: %v", msgs)
-		}
+		assertPlaceholderUserTurn(t, m)
 	})
 	t.Run("string input becomes user message", func(t *testing.T) {
 		m := mustBuild(t, "openai-response", `{"input":"hi"}`, nil)
@@ -589,8 +604,8 @@ func TestBuildRequestResponsesVariants(t *testing.T) {
 	})
 	t.Run("function_call_output array of input_text joins", func(t *testing.T) {
 		m := mustBuild(t, "openai-response",
-			`{"input":[{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]}]}`, nil)
-		tool := m["messages"].([]any)[0].(map[string]any)
+			`{"input":[{"type":"function_call","call_id":"c1","name":"f","arguments":"{}"},{"type":"function_call_output","call_id":"c1","output":[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]}]}`, nil)
+		tool := m["messages"].([]any)[1].(map[string]any)
 		if tool["role"] != "tool" || tool["tool_call_id"] != "c1" || tool["content"] != "ab" {
 			t.Fatalf("array output not flattened: %v", tool)
 		}
@@ -640,23 +655,20 @@ func TestBuildRequestResponsesVariants(t *testing.T) {
 	t.Run("null message content skipped", func(t *testing.T) {
 		m := mustBuild(t, "openai-response",
 			`{"input":[{"type":"message","role":"user","content":null},{"type":"message","role":"system","content":null}]}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("null content produced messages: %v", msgs)
-		}
+		// Contentless messages contribute nothing to the translation; when
+		// that empties the whole history the minItems guard synthesizes the
+		// placeholder user turn instead of handing upstream "messages": [].
+		assertPlaceholderUserTurn(t, m)
 	})
 	t.Run("empty string content skipped", func(t *testing.T) {
 		m := mustBuild(t, "openai-response",
 			`{"input":[{"type":"message","role":"user","content":""}]}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("empty content produced messages: %v", msgs)
-		}
+		assertPlaceholderUserTurn(t, m)
 	})
 	t.Run("empty parts array skipped", func(t *testing.T) {
 		m := mustBuild(t, "openai-response",
 			`{"input":[{"type":"message","role":"user","content":[]}]}`, nil)
-		if msgs := m["messages"].([]any); len(msgs) != 0 {
-			t.Fatalf("empty parts produced messages: %v", msgs)
-		}
+		assertPlaceholderUserTurn(t, m)
 	})
 	t.Run("system text parts joined", func(t *testing.T) {
 		m := mustBuild(t, "openai-response",
@@ -747,11 +759,10 @@ func TestBuildRequestResponsesErrors(t *testing.T) {
 	if eErr != nil {
 		t.Fatalf("strict mode unexpected error: %+v", eErr)
 	}
-	if m := decodeOut(t, out, nil)["messages"]; m != nil {
-		if msgs, ok := m.([]any); !ok || len(msgs) != 0 {
-			t.Fatalf("strict mode skipped wrong: %v", m)
-		}
-	}
+	// The skipped-only history is empty after translation; the minItems
+	// guard substitutes the placeholder user turn (upstream 400s on
+	// "messages": []), same as the non-strict path.
+	assertPlaceholderUserTurn(t, decodeOut(t, out, eErr))
 	// A non-function tool type is unsupported_protocol_or_parameter (FR-009).
 	_, eErr = BuildRequest("m", "openai-response", []byte(`{"tools":[{"type":"web_search"}]}`), nil, "strict")
 	if eErr == nil || eErr.Class != errclass.ClassUnsupported {

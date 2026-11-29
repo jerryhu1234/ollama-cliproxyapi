@@ -36,9 +36,20 @@ func AuthHeaders(key string) http.Header {
 // input is ClassTranslation. Errors are descriptive and redacted — no
 // silent loss of tools or reasoning controls.
 func BuildRequest(upstreamModel, sourceFormat string, sourceBody []byte, ts *pluginapi.ThinkingSupport, responsesCompatibility ...string) ([]byte, *errclass.Error) {
+	out, eErr := buildRequestInner(upstreamModel, sourceFormat, sourceBody, ts, responsesCompatibility...)
+	if eErr != nil {
+		return nil, eErr
+	}
+	return slimToolSchemas(out)
+}
+
+// buildRequestInner is the format dispatch proper; BuildRequest wraps it
+// with the tool-schema size pass so every CC-body emission point goes
+// through it exactly once.
+func buildRequestInner(upstreamModel, sourceFormat string, sourceBody []byte, ts *pluginapi.ThinkingSupport, responsesCompatibility ...string) ([]byte, *errclass.Error) {
 	switch sourceFormat {
 	case "openai":
-		return buildOpenAIRequest(upstreamModel, sourceBody)
+		return buildOpenAIRequest(upstreamModel, sourceBody, ts)
 	case "claude":
 		return claudeToChat(upstreamModel, sourceBody, ts)
 	case "openai-response":
@@ -55,7 +66,15 @@ func BuildRequest(upstreamModel, sourceFormat string, sourceBody []byte, ts *plu
 // buildOpenAIRequest rewrites the top-level model field of an OpenAI request
 // body to upstreamModel and strips any malformed top-level thinking object.
 // DeepSeek models fail if thinking lacks a valid string type field.
-func buildOpenAIRequest(upstreamModel string, body []byte) ([]byte, *errclass.Error) {
+// The client history is otherwise passed through verbatim — except when its
+// tool pairing violates the upstream contract (upstream resolves each tool
+// message's name through the assistant tool_calls and rejects orphans,
+// empty tool_call_ids, and unanswered calls): in that case the messages are
+// repaired in place and the body re-serialized, while well-formed requests
+// keep the byte-identical passthrough. reasoning_effort is likewise
+// translated into the Ollama vocabulary (UpstreamChatEffort); only values
+// that actually change break the fast path.
+func buildOpenAIRequest(upstreamModel string, body []byte, ts *pluginapi.ThinkingSupport) ([]byte, *errclass.Error) {
 	var req map[string]json.RawMessage
 	if err := json.Unmarshal(body, &req); err != nil {
 		return nil, errclass.Translation("malformed openai request JSON: " + err.Error())
@@ -67,6 +86,41 @@ func buildOpenAIRequest(upstreamModel string, body []byte) ([]byte, *errclass.Er
 	validThinking := hasThinking && isValidThinking(rawThinking)
 	if hasThinking && !validThinking {
 		delete(req, "thinking")
+	}
+	// Translate the client's reasoning_effort into the Ollama vocabulary:
+	// "minimal" is only a compatibility alias on current builds and was
+	// outright rejected by earlier ones, "auto" has no wire spelling, and
+	// an off-state-incapable declaration gets "low". Only rewrites when the
+	// value actually changes, so supported values keep the raw-body fast
+	// path.
+	effortChanged := false
+	if raw, ok := req["reasoning_effort"]; ok {
+		var effort string
+		if json.Unmarshal(raw, &effort) == nil {
+			mapped, keep := thinking.UpstreamChatEffort(strings.ToLower(strings.TrimSpace(effort)), ts)
+			switch {
+			case !keep:
+				delete(req, "reasoning_effort")
+				effortChanged = true
+			case mapped != effort:
+				req["reasoning_effort"] = json.RawMessage(`"` + mapped + `"`)
+				effortChanged = true
+			}
+		}
+	}
+	rawMessages, hasMessages := req["messages"]
+	repairedMessages, pairRepaired := repairRawChatToolPairing(rawMessages, hasMessages)
+	if pairRepaired {
+		fixed, marshalErr := json.Marshal(repairedMessages)
+		if marshalErr != nil {
+			return nil, errclass.Translation("repaired messages cannot be represented as JSON: " + marshalErr.Error())
+		}
+		req["messages"] = fixed
+	}
+	if !pairRepaired && !effortChanged {
+		if raw, ok := req["model"]; ok && string(raw) == `"`+upstreamModel+`"` && (validThinking || !hasThinking) {
+			return body, nil
+		}
 	}
 	// Usage capture parity with responsesToChat/claudeToChat: when a
 	// client already carries stream_options.include_usage the body is
@@ -81,7 +135,7 @@ func buildOpenAIRequest(upstreamModel string, body []byte) ([]byte, *errclass.Er
 			usageInjected = true
 		}
 	}
-	if !usageInjected {
+	if !usageInjected && !pairRepaired && !effortChanged {
 		if raw, ok := req["model"]; ok && string(raw) == `"`+upstreamModel+`"` && (validThinking || !hasThinking) {
 			return body, nil
 		}
@@ -190,7 +244,12 @@ func claudeToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSuppo
 		out.Stop = src.StopSequences
 	}
 	if shared.ThinkingEnabled(src.Thinking) {
-		out.ReasoningEffort = thinking.EffortFromBudget(src.Thinking.BudgetTokens, ts)
+		// The budget-derived effort translates into the Ollama Chat
+		// Completions vocabulary (FR-005): "auto" (dynamic sentinel) omits
+		// the field so the model default applies.
+		if effort, keep := thinking.UpstreamChatEffort(thinking.EffortFromBudget(src.Thinking.BudgetTokens, ts), ts); keep {
+			out.ReasoningEffort = effort
+		}
 	}
 	applyToolChoiceCC(out, src.ToolChoiceKind, src.ToolChoiceName)
 	if src.System != "" {
@@ -225,7 +284,25 @@ func claudeToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSuppo
 			Function: shared.CCFunction{Name: t.Name, Description: t.Description, Parameters: schema},
 		})
 	}
+	// Upstream resolves every role:"tool" message's tool name through the
+	// assistant tool_calls ("tool message needs a resolvable tool name");
+	// tool_result blocks translated without a tool_use_id, or with one no
+	// assistant turn answers, must be repaired before handover — the same
+	// policy the Responses leg applies (FR-005).
+	out.Messages = repairChatToolPairing(out.Messages)
+	out.Messages = ensureNonEmptyMessages(out.Messages)
 	return encode(out), nil
+}
+
+// ensureNonEmptyMessages guards the upstream minItems=1 validation on the
+// messages array ("Too small: expected array to have >=1 items"): a
+// translation that drops or never produces any message gains the
+// placeholder user turn instead of an empty array.
+func ensureNonEmptyMessages(msgs []ccMessage) []ccMessage {
+	if len(msgs) > 0 {
+		return msgs
+	}
+	return []ccMessage{{Role: "user", Content: emptyHistoryPlaceholder}}
 }
 
 // claudeResultText flattens tool_result content (string or blocks) into a
@@ -421,7 +498,12 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 		if eErr := thinking.ValidateEffort(src.Reasoning.Effort, ts); eErr != nil {
 			return nil, eErr
 		}
-		out.ReasoningEffort = strings.ToLower(strings.TrimSpace(src.Reasoning.Effort))
+		effort := strings.ToLower(strings.TrimSpace(src.Reasoning.Effort))
+		if mapped, keep := thinking.UpstreamChatEffort(effort, ts); keep {
+			out.ReasoningEffort = mapped
+		}
+		// Unrepresentable values ("auto") are dropped: omitting the field
+		// gives the upstream model default, which is what auto asks for.
 	}
 	kind, tcName, tcNamespace, eErr := shared.DecodeToolChoiceIdentity(src.ToolChoice)
 	preserveRawToolChoice := false
@@ -586,6 +668,12 @@ func responsesToChat(upstreamModel string, body []byte, ts *pluginapi.ThinkingSu
 	}
 
 	flushToolImages()
+
+	// Upstream (OpenAI-compatible) rejects any request where a tool response
+	// is separated from, or unrelated to, its assistant tool_calls message;
+	// repair the pairing before handing the request over (FR-005).
+	out.Messages = repairChatToolPairing(out.Messages)
+	out.Messages = ensureNonEmptyMessages(out.Messages)
 	return encode(out), nil
 }
 

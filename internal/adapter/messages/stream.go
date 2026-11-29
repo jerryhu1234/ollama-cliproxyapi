@@ -147,7 +147,12 @@ func (sc *StreamConverter) validateTools() (bool, *errclass.Error) {
 			raw := shared.DefaultArgs(bs.args.String())
 			var v any
 			if json.Unmarshal([]byte(raw), &v) != nil {
-				return false, errclass.Translation("Messages tool arguments were incomplete at stream completion")
+				// The upstream stopped with unparseable tool_use
+				// arguments — model degeneration or a length cut
+				// mid-arguments. Upstream fault, never a translation
+				// failure (host apply_patch precedent: 502 retryable).
+				return false, errclass.UpstreamFallback(fmt.Sprintf(
+					"Messages tool arguments were incomplete at stream completion (upstream stop_reason %q)", sc.stopReason))
 			}
 		}
 	}
@@ -281,7 +286,7 @@ func (sc *StreamConverter) dispatchOpenAI(etype string, ev *sseEvent, events *[]
 			sc.emitChunk(events, map[string]any{"content": ev.Delta.Text}, "", false)
 		case "input_json_delta":
 			if bs == nil || bs.kind != "tool_use" {
-				return false, errclass.Translation("tool arguments fragment without a tool_use block start")
+				return false, errclass.UpstreamFallback("tool arguments fragment without a tool_use block start")
 			}
 			var tc map[string]any
 			if !bs.emitted {
@@ -395,7 +400,7 @@ func (sc *StreamConverter) dispatchResponses(etype string, ev *sseEvent, events 
 			*events = append(*events, sc.responsesEm().TextDelta(sc.msgID, dIdx, ev.Delta.Text))
 		case "input_json_delta":
 			if bs == nil || bs.kind != "tool_use" {
-				return false, errclass.Translation("tool arguments fragment without a tool_use block start")
+				return false, errclass.UpstreamFallback("tool arguments fragment without a tool_use block start")
 			}
 			bs.args.WriteString(ev.Delta.PartialJSON)
 			*events = append(*events, sc.responsesEm().ArgsDelta(bs.id, bs.outIdx, ev.Delta.PartialJSON))
@@ -474,7 +479,7 @@ func (sc *StreamConverter) FinalizeStream() ([][]byte, *errclass.Error) {
 		return nil, nil
 	}
 	if !sc.streamState.Snapshot.FinishSeen {
-		return nil, errclass.Translation("Messages stream ended before a terminal stop reason")
+		return nil, errclass.UpstreamFallback("Messages stream ended before a terminal stop reason")
 	}
 	if _, e := sc.validateTools(); e != nil {
 		return nil, e
