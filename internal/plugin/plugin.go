@@ -331,6 +331,7 @@ func (m *Manager) handleLifecycle(request []byte) ([]byte, error) {
 	if err := m.materializeAuthRecords(ctx, cfg); err != nil {
 		return ErrEnvelope("auth_materialization_failed", err.Error()), nil
 	}
+	m.reportOrphanedAuthRecords(ctx, cfg)
 	// A nil *HostBridge must not enter the interface as a typed nil, or
 	// catalog's nil-client guard never fires and Refresh panics inside Do.
 	var client catalog.HostClient
@@ -400,6 +401,49 @@ func authKeyHash(key string) string {
 // producer agrees without recomputing it.
 func authRecordIDFromHash(hash string) string { return ProviderID + "-key-" + hash }
 func authFileNameFromHash(hash string) string { return authRecordIDFromHash(hash) + ".json" }
+
+// reportOrphanedAuthRecords surfaces the dead-credential surface (L0
+// diagnostic, ported from the CommandCode plugin's eb6fccb audit): the host
+// routes requests to every materialized auth entry — the executor takes the
+// upstream key from the selected auth's attributes, not from config — so a
+// config-removed key's file keeps being a routeable credential until an
+// operator deletes it by hand. There is no host.auth.delete ABI yet, so this
+// is report-only: once per lifecycle, files following this provider's
+// naming pattern whose digest is not in the config are logged by digest
+// (digest-only fields, FR-011). Best-effort: AuthList failure is skipped
+// silently, never blocking the lifecycle.
+func (m *Manager) reportOrphanedAuthRecords(ctx context.Context, cfg config.Config) {
+	if m.bridge == nil || (ctx != nil && ctx.Err() != nil) {
+		return
+	}
+	entries, err := m.bridge.AuthList(ctx)
+	if err != nil {
+		return
+	}
+	current := make(map[string]struct{}, len(cfg.APIKeys))
+	for _, k := range cfg.APIKeys {
+		current[authFileNameFromHash(authKeyHash(k.Value))] = struct{}{}
+	}
+	namePrefix := ProviderID + "-key-"
+	orphans := make([]string, 0, 1)
+	for _, entry := range entries {
+		name := strings.TrimSpace(entry.Name)
+		if !strings.HasPrefix(name, namePrefix) || !strings.HasSuffix(name, ".json") {
+			continue // foreign-provider or patternless entries are not ours
+		}
+		if _, ok := current[name]; ok {
+			continue
+		}
+		orphans = append(orphans,
+			strings.TrimSuffix(strings.TrimPrefix(name, namePrefix), ".json"))
+	}
+	if len(orphans) == 0 {
+		return
+	}
+	_ = m.bridge.Log("warn",
+		"orphaned ollama auth files: keys removed from config still materialized as routeable credentials; operator delete or tombstone pending",
+		map[string]any{"digests": strings.Join(orphans, ", ")})
+}
 
 // materializeAuthRecords makes CPA-visible auth files idempotently. Existing
 // records are discovered through CPA so their host-managed metadata is never
