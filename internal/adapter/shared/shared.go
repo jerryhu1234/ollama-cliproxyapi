@@ -1568,8 +1568,19 @@ func CCUsageFrom(promptTokens, completionTokens int64, details UsageDetails) map
 		"completion_tokens": completionTokens,
 		"total_tokens":      promptTokens + completionTokens,
 	}
-	if details.CachedTokens != nil {
-		usage["prompt_tokens_details"] = map[string]any{"cached_tokens": *details.CachedTokens}
+	if details.CachedTokens != nil || details.CacheWriteTokens != nil {
+		promptDetails := map[string]any{}
+		if details.CachedTokens != nil {
+			promptDetails["cached_tokens"] = *details.CachedTokens
+		}
+		if details.CacheWriteTokens != nil {
+			// Mirrors the host's cc usage parser
+			// (prompt_tokens_details.cache_creation_tokens), so plugin-carried
+			// upstream cache-write tokens survive into usage records instead of
+			// being dropped at the cc boundary.
+			promptDetails["cache_creation_tokens"] = *details.CacheWriteTokens
+		}
+		usage["prompt_tokens_details"] = promptDetails
 	}
 	if details.ReasoningTokens != nil {
 		usage["completion_tokens_details"] = map[string]any{"reasoning_tokens": *details.ReasoningTokens}

@@ -31,6 +31,30 @@ type claudeUsageIn struct {
 	OutputTokens  int64  `json:"output_tokens"`
 	CacheRead     *int64 `json:"cache_read_input_tokens"`
 	CacheCreation *int64 `json:"cache_creation_input_tokens"`
+	// CacheCreationObject mirrors the Anthropic TTL breakdown
+	// (usage.cache_creation.{ephemeral_5m,ephemeral_1h}_input_tokens).
+	// It fills in cache-write tokens when the legacy scalar is absent,
+	// matching the host CPA ≥8.1.1 parser (CommandCode 88b7628 port).
+	CacheCreationObject *cacheCreationTTL `json:"cache_creation"`
+}
+
+// writeTokens resolves the cache-write count: the legacy scalar is
+// authoritative; the TTL object only fills the scalar's absence.
+func (u claudeUsageIn) writeTokens() *int64 {
+	if u.CacheCreation != nil {
+		return u.CacheCreation
+	}
+	if c := u.CacheCreationObject; c != nil && (c.Ephemeral5m != nil || c.Ephemeral1h != nil) {
+		sum := int64(0)
+		if c.Ephemeral5m != nil {
+			sum += int64(*c.Ephemeral5m)
+		}
+		if c.Ephemeral1h != nil {
+			sum += int64(*c.Ephemeral1h)
+		}
+		return &sum
+	}
+	return nil
 }
 
 type claudeResponseIn struct {
@@ -131,7 +155,7 @@ func claudeToChat(body []byte) ([]byte, *errclass.Error) {
 			"message":       msg,
 			"finish_reason": finish,
 		}},
-		shared.CCUsageFrom(resp.Usage.InputTokens+valueOrZero(resp.Usage.CacheRead)+valueOrZero(resp.Usage.CacheCreation), resp.Usage.OutputTokens, shared.UsageDetails{CachedTokens: resp.Usage.CacheRead}))
+		shared.CCUsageFrom(resp.Usage.InputTokens+valueOrZero(resp.Usage.CacheRead)+valueOrZero(resp.Usage.writeTokens()), resp.Usage.OutputTokens, shared.UsageDetails{CachedTokens: resp.Usage.CacheRead, CacheWriteTokens: resp.Usage.writeTokens()}))
 	b, _ := json.Marshal(out) // composed marshallable types only; cannot fail
 	return b, nil
 }
@@ -173,7 +197,7 @@ func claudeToResponses(body []byte) ([]byte, *errclass.Error) {
 		Model:  resp.Model,
 		Status: status,
 		Output: []any{},
-		Usage:  shared.NewResponsesUsageFrom(resp.Usage.InputTokens+valueOrZero(resp.Usage.CacheRead)+valueOrZero(resp.Usage.CacheCreation), resp.Usage.OutputTokens, shared.UsageDetails{CachedTokens: resp.Usage.CacheRead, CacheWriteTokens: resp.Usage.CacheCreation}),
+		Usage:  shared.NewResponsesUsageFrom(resp.Usage.InputTokens+valueOrZero(resp.Usage.CacheRead)+valueOrZero(resp.Usage.writeTokens()), resp.Usage.OutputTokens, shared.UsageDetails{CachedTokens: resp.Usage.CacheRead, CacheWriteTokens: resp.Usage.writeTokens()}),
 	}
 	oa := shared.NewOutputAssembler(resp.ID)
 	for _, blk := range resp.Content {
